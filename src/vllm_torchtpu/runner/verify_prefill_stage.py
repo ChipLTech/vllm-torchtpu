@@ -31,6 +31,7 @@ from vllm_torchtpu import envs
 from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackendImpl
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.spec_decode.utils import verify_window_len
+from vllm_torchtpu.tpu_vfio import is_dlc_backend
 
 if TYPE_CHECKING:
     from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
@@ -55,6 +56,8 @@ def stage_len(runner: "TPUModelRunner", layers: Mapping[str, Any]) -> int | None
     megakernel build their request distributions elsewhere, so they keep
     MIXED.
     """
+    if is_dlc_backend():
+        return None
     spec = runner.speculative_config
     if (
         spec is None

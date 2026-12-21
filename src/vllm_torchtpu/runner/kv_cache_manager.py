@@ -102,6 +102,7 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 from vllm_torchtpu.runner.kv_cache_dsv4 import DsV4KVCacheAllocator
 from vllm_torchtpu.runner.model_adapters import ModelAdapter
+from vllm_torchtpu.tpu_vfio import is_dlc_backend
 from vllm_torchtpu.utils import synchronize_tensors
 
 if TYPE_CHECKING:
@@ -494,7 +495,8 @@ class KVCacheManager:
             # Classic Attention path
             elif isinstance(attn_module, Attention):
                 if (
-                    attn_module.attn_type == AttentionType.DECODER
+                    not is_dlc_backend()
+                    and attn_module.attn_type == AttentionType.DECODER
                     and attn_module.head_size == 64
                     and self.runner.cache_config.get_resolved_kv_cache_layout()
                     is VllmKVCacheLayout.LBHNC

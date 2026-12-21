@@ -77,6 +77,7 @@ from vllm.model_executor.layers.rotary_embedding.ernie45_vl_rope import (
 
 from vllm_torchtpu import rope_in_graph
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.tpu_vfio import is_dlc_backend
 
 logger = init_logger(__name__)
 
@@ -125,19 +126,27 @@ def _maybe_compact_neox_rope_cache(self: RotaryEmbedding) -> None:
         return
 
     half = self.rotary_dim // 2
-    cos_full, sin_full = cache[:, :half], cache[:, half:]
+    # Init-time cache inspection must stay on the host. DLC otherwise tries to
+    # compile the BF16 rank-1 comparison as a device graph before model load.
+    cache_cpu = cache.detach().to(device="cpu", dtype=torch.float32)
+    cos_full_cpu, sin_full_cpu = cache_cpu[:, :half], cache_cpu[:, half:]
     # Standard RoPE rotates every pair up to half - 1; exit early without
     # scanning the full cache when the last angle pair is not identity.
-    if bool((cos_full[:, -1] != 1).any() or (sin_full[:, -1] != 0).any()):
+    if bool(
+        (cos_full_cpu[:, -1] != 1).any()
+        or (sin_full_cpu[:, -1] != 0).any()
+    ):
         return
 
-    active = ((cos_full != 1) | (sin_full != 0)).any(dim=0).nonzero(as_tuple=False)
+    active = ((cos_full_cpu != 1) | (sin_full_cpu != 0)).any(dim=0).nonzero(
+        as_tuple=False
+    )
     if active.numel() == 0:
         return
     rot_angles = int(active[-1].item()) + 1
 
     compact = torch.cat(
-        (cos_full[:, :rot_angles], sin_full[:, :rot_angles]), dim=-1
+        (cache[:, :rot_angles], cache[:, half : half + rot_angles]), dim=-1
     ).contiguous()
     self.register_buffer("cos_sin_cache", compact, persistent=False)
     logger.info_once(
@@ -332,7 +341,15 @@ def _make_tpu_rope_class(base: type[RotaryEmbedding]) -> type[RotaryEmbedding]:
     else:
 
         def _tpu_rope_init(self: RotaryEmbedding, *args, **kwargs) -> None:
-            base.__init__(self, *args, **kwargs)
+            if is_dlc_backend():
+                target = torch.get_default_device()
+                with torch.device("cpu"):
+                    base.__init__(self, *args, **kwargs)
+                for name, buffer in self._buffers.items():
+                    if buffer is not None and buffer.device.type == "cpu":
+                        self._buffers[name] = buffer.to(target)
+            else:
+                base.__init__(self, *args, **kwargs)
             _maybe_compact_neox_rope_cache(self)
 
         attrs = {

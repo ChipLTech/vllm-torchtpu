@@ -20,6 +20,7 @@ startup without importing vLLM's rotary layers.
 from typing import TYPE_CHECKING
 
 from vllm_torchtpu.additional_config_flags import additional_config_bool
+from vllm_torchtpu.tpu_vfio import is_dlc_backend
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -34,4 +35,6 @@ KEY = "tpu_rope_in_graph"
 
 def in_graph_enabled(vllm_config: "VllmConfig | None") -> bool:
     """Returns the setting; a non-bool value raises."""
+    if is_dlc_backend():
+        return False
     return additional_config_bool(vllm_config, KEY)

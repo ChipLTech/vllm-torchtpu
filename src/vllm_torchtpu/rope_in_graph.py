@@ -42,6 +42,7 @@ from vllm.model_executor.layers.rotary_embedding.ernie45_vl_rope import (
 
 from vllm_torchtpu import rope_in_graph_flag
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.tpu_vfio import is_dlc_backend
 
 logger = init_logger(__name__)
 
@@ -851,21 +852,41 @@ class Tier1InGraphRopeMixin:
         """Hook run after `super().__init__` when keeping a precomputed table."""
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
-        use_tier1 = rope_in_graph_flag.in_graph_enabled(
-            get_current_vllm_config_or_none()
+        use_tier1 = (
+            False
+            if is_dlc_backend()
+            else rope_in_graph_flag.in_graph_enabled(get_current_vllm_config_or_none())
         )
         if use_tier1:
             self._tpu_skip_cos_sin_cache_alloc = True
-        try:
-            super().__init__(*args, **kwargs)
-        finally:
-            self.__dict__.pop("_tpu_skip_cos_sin_cache_alloc", None)
+        if is_dlc_backend():
+            target = torch.get_default_device()
+            init_args = list(args)
+            init_kwargs = dict(kwargs)
+            if len(init_args) >= 7:
+                init_args[6] = False
+            else:
+                init_kwargs["init_cache"] = False
+            with torch.device("cpu"):
+                try:
+                    super().__init__(*init_args, **init_kwargs)
+                finally:
+                    self.__dict__.pop("_tpu_skip_cos_sin_cache_alloc", None)
+                if not use_tier1:
+                    cache = self._compute_cos_sin_cache().to(self.dtype)
+                    self.register_buffer("cos_sin_cache", cache, persistent=False)
+            for name, buffer in self._buffers.items():
+                if buffer is not None and buffer.device.type == "cpu":
+                    self._buffers[name] = buffer.to(target)
+        else:
+            try:
+                super().__init__(*args, **kwargs)
+            finally:
+                self.__dict__.pop("_tpu_skip_cos_sin_cache_alloc", None)
         if use_tier1:
             spec = install_tier1_in_graph_rope(cast(nn.Module, self))
             if spec is not None:
                 return
-            # Fallback: rebuild the precomputed cache exactly as
-            # `RotaryEmbeddingBase.__init__` would have when `init_cache` ran.
             rope: Any = self
             if "cos_sin_cache" in rope._buffers:
                 _restore_upstream_table(rope)

@@ -28,6 +28,7 @@ from vllm import utils
 from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.math_utils import largest_divisor as largest_divisor
+from vllm_torchtpu.tpu_vfio import is_dlc_backend
 
 GBYTES = 1024 * 1024 * 1024
 TPU_HEAD_SIZE_ALIGNMENT = 128
@@ -136,6 +137,8 @@ def hbm_usage_bytes(devices: Any) -> list[tuple[int, int]]:
 def local_device_kind() -> str:
     """The `device_kind` of this process's first local JAX device (e.g.
     `"TPU7x"`, or `"cpu"` off TPU). No collective."""
+    if is_dlc_backend():
+        return "TPU_DLC"
     devices = jax.local_devices()
     if not devices:
         raise RuntimeError(

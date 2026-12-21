@@ -1038,6 +1038,9 @@ class TpuPlatform(Platform):
     ) -> str:
         from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
+        if is_dlc_backend() and not attn_selector_config.use_mla:
+            return "vllm_torchtpu.layers.adapter.dlc_attention.DlcAttentionBackend"
+
         # Ensure TPU attention backends (such as CUSTOM, which has no upstream
         # default) are registered in the scheduler process, which resolves the
         # backend for KV offloading without instantiating model layers.
@@ -1288,10 +1291,15 @@ class TpuPlatform(Platform):
         )
         from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
 
-        from vllm_torchtpu.layers.adapter.attention import (
-            PallasAttentionBackend,
-            PallasBatchedRPAAttentionBackend,
-        )
+        if is_dlc_backend():
+            from vllm_torchtpu.layers.adapter.dlc_attention import DlcAttentionBackend
+
+            backend = DlcAttentionBackend
+        else:
+            from vllm_torchtpu.layers.adapter.attention import (
+                PallasAttentionBackend,
+                PallasBatchedRPAAttentionBackend,
+            )
 
         # Lazy: importing vllm_torchtpu.layers loads the model layers, which need
         # vllm.platforms while it is still loading (a cycle).
@@ -1300,18 +1308,19 @@ class TpuPlatform(Platform):
         )
 
         selected_backend = vllm_config.attention_config.backend
-        if is_registered_attention_backend(selected_backend):
-            assert selected_backend is not None
-            backend = selected_backend.get_class()
-            if not issubclass(backend, PallasAttentionBackend):
-                raise TypeError(
-                    f"--attention-backend {selected_backend.name.lower()} resolves "
-                    f"to {backend.__qualname__}, not a PallasAttentionBackend."
-                )
-        elif selected_backend == AttentionBackendEnum.CUSTOM:
-            backend = PallasBatchedRPAAttentionBackend
-        else:
-            backend = PallasAttentionBackend
+        if not is_dlc_backend():
+            if is_registered_attention_backend(selected_backend):
+                assert selected_backend is not None
+                backend = selected_backend.get_class()
+                if not issubclass(backend, PallasAttentionBackend):
+                    raise TypeError(
+                        f"--attention-backend {selected_backend.name.lower()} resolves "
+                        f"to {backend.__qualname__}, not a PallasAttentionBackend."
+                    )
+            elif selected_backend == AttentionBackendEnum.CUSTOM:
+                backend = PallasBatchedRPAAttentionBackend
+            else:
+                backend = PallasAttentionBackend
         supported = [layout.name for layout in backend.supported_kv_cache_layouts()]
         if (
             vllm_config.model_config is not None
@@ -1322,7 +1331,11 @@ class TpuPlatform(Platform):
         # The hd64 kernel allocates HEAD_ALONG_SUBLANE pages even under HND.
         # ModelConfig.get_head_size() collapses differing layers with max(), so
         # also check each layer's typed ModelArchitectureConfig view.
-        if layout is VllmKVCacheLayout.LBHNC and vllm_config.model_config is not None:
+        if (
+            not is_dlc_backend()
+            and layout is VllmKVCacheLayout.LBHNC
+            and vllm_config.model_config is not None
+        ):
             arch_config = vllm_config.model_config.model_arch_config
             has_hd64_layer = vllm_config.model_config.get_head_size() == 64 or any(
                 arch_config[i].head_size == 64

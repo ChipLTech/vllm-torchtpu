@@ -692,6 +692,8 @@ def _compute_num_reqs_in_chunk(
 
 def _validate_libtpu_version() -> None:
     """Validate libtpu opportunistically if it is present."""
+    if is_dlc_backend():
+        return
     library_path = get_tpu_library_path()
     if library_path is not None:
         # JAX loads TPU_LIBRARY_PATH in preference to the pip package and
@@ -985,7 +987,7 @@ class TPUModelRunner(GPUModelRunner):
             # otherwise leave JAX seeing only one chip. Initialize JAX first
             # so partial sequence layout backends own the full local device
             # set.
-            layout_devices = list(jax.local_devices())
+            layout_devices = [] if is_dlc_backend() else list(jax.local_devices())
             logger.info(
                 "Pre-initialized JAX backend for partial sequence layout "
                 "| world_size=%d | visible_devices=%d",
@@ -7411,6 +7413,8 @@ class TPUModelRunner(GPUModelRunner):
         return self._megakernel.hbm_reserve_bytes(self)
 
     def _initialize_pallas_kernels(self):
+        if is_dlc_backend():
+            return
         self._initialize_attention_kernels()
         self._initialize_quantization_kernels()
 
@@ -7428,6 +7432,8 @@ class TPUModelRunner(GPUModelRunner):
 
     def _initialize_attention_kernels(self, force: bool = False) -> None:
         """Pre-build Pallas RPA and custom attention kernels before torch.compile."""
+        if is_dlc_backend():
+            return
         if self._attention_kernels_initialized and not force:
             return
         from vllm_torchtpu.layers.adapter.attention import (
@@ -10514,10 +10520,16 @@ class TPUModelRunner(GPUModelRunner):
     ) -> None:
         from vllm.compilation.wrapper import reset_compile_wrapper
 
-        from vllm_torchtpu.layers.adapter.linear_common import (
-            _get_quantized_matmul_fp4_op,
-            _get_quantized_matmul_op,
-        )
+        quantized_matmul_fp4 = None
+        quantized_matmul = None
+        if not is_dlc_backend():
+            from vllm_torchtpu.layers.adapter.linear_common import (
+                _get_quantized_matmul_fp4_op,
+                _get_quantized_matmul_op,
+            )
+
+            quantized_matmul_fp4 = _get_quantized_matmul_fp4_op
+            quantized_matmul = _get_quantized_matmul_op
 
         # set_current_vllm_config is required for the post-reset compile
         # path: reset_compile_wrapper restores the wrapper's original
@@ -10531,10 +10543,12 @@ class TPUModelRunner(GPUModelRunner):
         # determine_available_memory() reaches this profile run.
         with set_current_vllm_config(self.vllm_config):
             self._initialize_attention_kernels()
-            # Pre-warm FP8 quantized-matmul lock; Dynamo can't trace Lock.
-            _get_quantized_matmul_op()
-            # Same for the NVFP4 W4A16 matmul op.
-            _get_quantized_matmul_fp4_op()
+            if not is_dlc_backend():
+                # Pre-warm quantized-matmul locks; Dynamo cannot trace Lock.
+                assert quantized_matmul is not None
+                assert quantized_matmul_fp4 is not None
+                quantized_matmul()
+                quantized_matmul_fp4()
 
             # Compile backbone here so XLA materializes the FP8 activation
             # slab; vLLM's post-probe sees the real HBM. Cache writes are
@@ -10575,6 +10589,12 @@ class TPUModelRunner(GPUModelRunner):
         if layer_names and layer_names[0] in layers:
             return cast(type[Any], layers[layer_names[0]].get_attn_backend())
         if isinstance(kv_cache_spec, (AttentionSpec, MambaSpec)):
+            if is_dlc_backend():
+                from vllm_torchtpu.layers.adapter.dlc_attention import (
+                    DlcAttentionBackend,
+                )
+
+                return cast(type[Any], DlcAttentionBackend)
             return cast(type[Any], PallasAttentionBackend)
         raise NotImplementedError(f"Unsupported KV cache spec: {type(kv_cache_spec)!r}")
 
@@ -10650,11 +10670,16 @@ class TPUModelRunner(GPUModelRunner):
             return cdiv(model_len, self.block_size)
 
         max_num_local_reqs = self.max_num_local_reqs
+        page_backend = PallasAttentionBackend
+        if is_dlc_backend():
+            from vllm_torchtpu.layers.adapter.dlc_attention import DlcAttentionBackend
+
+            page_backend = DlcAttentionBackend
         if all_opted_out:
             self.num_reqs_max_model_len = min(max_num_local_reqs, self.max_num_tokens)
         else:
             self.num_reqs_max_model_len = min(
-                PallasAttentionBackend.get_max_num_seqs_for_pages(widest_table(None)),
+                page_backend.get_max_num_seqs_for_pages(widest_table(None)),
                 max_num_local_reqs,
                 self.max_num_tokens,
             )
@@ -10671,7 +10696,7 @@ class TPUModelRunner(GPUModelRunner):
             else:
                 pages = widest_table(self.most_model_len)
                 self.num_reqs_most_model_len = min(
-                    PallasAttentionBackend.get_max_num_seqs_for_pages(pages),
+                    page_backend.get_max_num_seqs_for_pages(pages),
                     max_num_local_reqs,
                     self.max_num_tokens,
                 )
