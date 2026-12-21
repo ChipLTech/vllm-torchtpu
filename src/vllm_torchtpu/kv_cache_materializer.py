@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import math
+import os
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, cast
@@ -34,6 +35,22 @@ from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
 _FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
 
 type LayerKVCache = torch.Tensor | list[torch.Tensor]
+
+
+def _zeros_for_device(
+    shape: tuple[int, ...], dtype: torch.dtype, device: torch.device
+) -> torch.Tensor:
+    """Allocate DLC zero buffers through one host-to-device transfer.
+
+    IREE lowering of ``torch.zeros(..., device='tpu')`` creates a fill
+    executable. Large KV pools then add an internal stream copy before model
+    loading, and the current DLC async queue can leave that copy waiting for a
+    CQE. A host zero buffer uses TorchTPU's ordinary H2D path and preserves the
+    same initialized cache contents.
+    """
+    if device.type == "tpu" and os.environ.get("TPU_BACKEND_TYPE") == "dlc":
+        return torch.zeros(shape, dtype=dtype).to(device)
+    return torch.zeros(shape, dtype=dtype, device=device)
 
 
 @dataclass(frozen=True)
@@ -95,9 +112,11 @@ def format_kv_cache_layout_summary(
 
     lines = [
         "TPU KV cache layout summary:",
-        f"  num_blocks={kv_cache_config.num_blocks} "
-        f"num_groups={len(kv_cache_config.kv_cache_groups)} "
-        f"num_raw_tensors={len(raw_tensors)}",
+        (
+            f"  num_blocks={kv_cache_config.num_blocks} "
+            f"num_groups={len(kv_cache_config.kv_cache_groups)} "
+            f"num_raw_tensors={len(raw_tensors)}"
+        ),
     ]
     for idx, raw in enumerate(raw_tensors):
         lines.append(
@@ -375,7 +394,7 @@ def allocate_raw_kv_cache_tensors(
         if spec.dtype in _FP8_DTYPES:
             raw = torch.empty(shape, dtype=spec.dtype, device=device)
         else:
-            raw = torch.zeros(shape, dtype=spec.dtype, device=device)
+            raw = _zeros_for_device(shape, spec.dtype, device)
         raw_tensors.append(raw)
     for layer_name, pool_index in pool_indices.items():
         layer_to_raw[layer_name] = raw_tensors[0 if block_major else pool_index]
@@ -400,7 +419,7 @@ def make_attention_cache_tensor(
         spec.head_size,
         cache_dtype_str=cache_dtype,
     )
-    return torch.zeros(shape, dtype=spec.dtype, device=device)
+    return _zeros_for_device(shape, spec.dtype, device)
 
 
 def can_share_attention_cache(
@@ -500,7 +519,7 @@ def materialize_shared_attention_cache(
             words_per_token,
             [layer_spec.head_size for _, layer_spec in layer_specs],
         )
-    return torch.zeros(pool_shape, dtype=spec.dtype, device=device)
+    return _zeros_for_device(pool_shape, spec.dtype, device)
 
 
 def _can_allocate_attention_cache_directly(
