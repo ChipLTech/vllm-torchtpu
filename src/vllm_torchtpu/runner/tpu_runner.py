@@ -4282,11 +4282,11 @@ class TPUModelRunner(GPUModelRunner):
         # their own mapping and do not consume this metadata field.
         if is_dlc_backend() and not self.uses_mrope:
             block_table = self.input_batch.block_table
-            if hasattr(block_table, "compute_slot_mapping"):
-                block_table.compute_slot_mapping(
+            if hasattr(block_table, "compute_slot_mapping_cpu"):
+                block_table.compute_slot_mapping_cpu(
                     num_reqs,
-                    query_start_loc[: num_reqs + 1],
-                    self.position_ids[:local_total_num_scheduled_tokens],
+                    self.query_start_loc_np[: num_reqs + 1],
+                    self.positions_np[:local_total_num_scheduled_tokens],
                 )
 
         # Compact-mamba: per-request recurrent-slot ids for this chunk. Only

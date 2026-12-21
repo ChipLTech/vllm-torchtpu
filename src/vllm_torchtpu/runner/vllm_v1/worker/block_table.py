@@ -192,6 +192,47 @@ class BlockTable:
             self.cp_kv_cache_interleave_size,
         )
 
+    def compute_slot_mapping_cpu(
+        self,
+        num_reqs: int,
+        query_start_loc: np.ndarray,
+        positions: np.ndarray,
+    ) -> None:
+        """Build the token-to-slot map without the CUDA Triton launcher.
+
+        The DLC backend does not use the GPU Runner's Triton slot-mapping
+        kernel. Its block table and scheduling arrays are already host-side,
+        so constructing this small integer vector on CPU avoids creating an
+        unsupported TorchTPU executable before the model graph starts.
+        """
+        if self.slot_mapping_mode == SlotMappingMode.NONE:
+            return
+        if num_reqs <= 0:
+            self.slot_mapping.np.fill(-1)
+            self.slot_mapping.copy_to_gpu(0)
+            return
+
+        starts = np.asarray(query_start_loc, dtype=np.int64)[: num_reqs + 1]
+        token_positions = np.asarray(positions, dtype=np.int64).reshape(-1)
+        total_tokens = min(int(token_positions.shape[0]), int(starts[num_reqs]))
+        mapping = self.slot_mapping.np
+        mapping.fill(-1)
+        if total_tokens == 0:
+            self.slot_mapping.copy_to_gpu(0)
+            return
+
+        token_indices = np.arange(total_tokens, dtype=np.int64)
+        request_indices = np.searchsorted(
+            starts[1:], token_indices, side="right"
+        ).astype(np.int64, copy=False)
+        request_indices = np.minimum(request_indices, num_reqs - 1)
+        page_indices = token_positions[:total_tokens] // self.block_size
+        row_indices = token_positions[:total_tokens] % self.block_size
+        page_indices = np.minimum(page_indices, self.max_num_blocks_per_req - 1)
+        block_ids = self.block_table.np[request_indices, page_indices]
+        mapping[:total_tokens] = block_ids * self.block_size + row_indices
+        self.slot_mapping.copy_to_gpu(total_tokens)
+
     def commit_block_table(self, num_reqs: int) -> None:
         self.block_table.copy_to_gpu(num_reqs)
 
