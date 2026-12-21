@@ -565,6 +565,9 @@ def _dlc_host_model_constants():
         return
 
     original_ones = torch.ones
+    from torch import tpu
+
+    previous_eager_mode = tpu.eager_mode
 
     def host_ones(*args: Any, **kwargs: Any) -> torch.Tensor:
         device = kwargs.get("device")
@@ -575,10 +578,12 @@ def _dlc_host_model_constants():
         return original_ones(*args, **kwargs)
 
     torch.ones = host_ones  # type: ignore[assignment]
+    tpu.eager_mode = tpu.EagerMode.DEFER_NEVER
     try:
         yield
     finally:
         torch.ones = original_ones  # type: ignore[assignment]
+        tpu.eager_mode = previous_eager_mode
 
 
 def _rotate_precompile_sweep(items: Collection[Any], sweep: str) -> list[Any]:
