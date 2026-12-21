@@ -149,6 +149,44 @@ def test_dlc_forward_matches_gqa_reference_and_updates_cache() -> None:
     torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
 
 
+def test_dlc_forward_single_request_uses_vectorized_path() -> None:
+    generator = torch.Generator(device="cpu").manual_seed(19)
+    num_tokens, num_heads, num_kv_heads, head_size = 5, 4, 2, 3
+    block_size = 256
+    query = torch.randn(num_tokens, num_heads, head_size, generator=generator)
+    key = torch.randn(num_tokens, num_kv_heads, head_size, generator=generator)
+    value = torch.randn(num_tokens, num_kv_heads, head_size, generator=generator)
+    cache = torch.zeros(1, num_kv_heads, block_size, 2 * head_size)
+    metadata = SimpleNamespace(
+        block_tables=torch.tensor([0], dtype=torch.int32),
+        seq_lens=torch.tensor([num_tokens], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, num_tokens], dtype=torch.int32),
+    )
+    scale = head_size**-0.5
+    impl = DlcAttentionBackendImpl(
+        num_heads, head_size, scale, num_kv_heads, None, None, "float32"
+    )
+    actual = impl.forward(None, query, key, value, cache, metadata)
+    expected_cache = torch.zeros_like(cache)
+    flat = expected_cache.permute(0, 2, 1, 3).reshape(
+        -1, num_kv_heads, 2 * head_size
+    )
+    flat[:num_tokens].copy_(torch.cat((key, value), dim=-1))
+    expected_cache = flat.reshape_as(
+        expected_cache.permute(0, 2, 1, 3)
+    ).permute(0, 2, 1, 3)
+    expected = _reference_attention(
+        query,
+        expected_cache,
+        metadata.seq_lens,
+        metadata.query_start_loc,
+        metadata.block_tables.reshape(1, 1),
+        scale,
+    )
+    torch.testing.assert_close(cache, expected_cache)
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+
+
 def test_dlc_forward_handles_dummy_profile_run() -> None:
     impl = DlcAttentionBackendImpl(2, 4, 0.5, 1, None, None, "bfloat16")
     query = torch.randn(3, 2, 4)

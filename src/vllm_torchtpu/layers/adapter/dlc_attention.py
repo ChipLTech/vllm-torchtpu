@@ -13,6 +13,7 @@ from __future__ import annotations
 from typing import Any, ClassVar
 
 import torch
+from torch.nn import functional as F
 from vllm.config import VllmConfig
 from vllm.v1.attention.backend import (
     AttentionBackend,
@@ -298,15 +299,55 @@ class DlcAttentionBackendImpl(AttentionImpl):
         lengths = seq_lens.reshape(-1).to(torch.int32)
         num_reqs = table.shape[0]
         num_tokens = query_3d.shape[0]
+        cache_capacity = table.shape[1] * block_size
+        cache_positions = torch.arange(
+            cache_capacity, device=query.device, dtype=torch.int32
+        )
+        if num_reqs == 1:
+            pages = table[0].to(torch.int64)
+            gathered = cache.index_select(0, pages).permute(1, 0, 2, 3)
+            gathered = gathered.reshape(
+                self.num_kv_heads, cache_capacity, 2 * self.head_size
+            )
+            key_cache = gathered[..., : self.head_size].unsqueeze(0).float()
+            value_cache = gathered[..., self.head_size :].unsqueeze(0).float()
+            query_positions = torch.arange(
+                num_tokens, device=query.device, dtype=torch.int32
+            )
+            valid = cache_positions[None, :] < lengths[0]
+            if self.use_causal_mask:
+                query_offset = lengths[0] - (starts[1] - starts[0])
+                absolute_query = query_offset + query_positions - starts[0]
+                valid = valid & (
+                    cache_positions[None, :] <= absolute_query[:, None]
+                )
+            with torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH):
+                result = F.scaled_dot_product_attention(
+                    query_3d.transpose(0, 1).unsqueeze(0).float(),
+                    key_cache,
+                    value_cache,
+                    attn_mask=valid,
+                    dropout_p=0.0,
+                    is_causal=False,
+                    scale=self.scale,
+                    enable_gqa=True,
+                ).squeeze(0).transpose(0, 1).to(query_3d.dtype)
+            belongs = (query_positions >= starts[0]) & (
+                query_positions < starts[1]
+            )
+            result = torch.where(
+                belongs[:, None, None], result, torch.zeros_like(result)
+            )
+            if output is not None:
+                output.copy_(result.reshape_as(output))
+                return output
+            return result.reshape_as(query)
+
         # The DLC runner captures one static 256-token bucket. Keep the loop
         # schedule independent of the symbolic bucket length, while allowing
         # the final query chunk to retain its dynamic tail size.
         bucket_tokens = 256 if block_size == 256 else num_tokens
         token_ids = torch.arange(bucket_tokens, device=query.device, dtype=torch.int32)
-        cache_capacity = table.shape[1] * block_size
-        cache_positions = torch.arange(
-            cache_capacity, device=query.device, dtype=torch.int32
-        )
         # Each group of query heads shares one KV head. Bound intermediate
         # sizes by processing one GQA group and at most 32 tokens at a time.
         heads_per_kv = self.num_heads // self.num_kv_heads
