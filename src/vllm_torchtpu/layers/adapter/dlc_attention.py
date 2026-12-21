@@ -111,8 +111,11 @@ def update_dlc_cache(
     # corrupt K/V values when both operations are fused by IREE.
     # Limit per-dispatch temporary sizes for the static token buckets.
     updated = padded.float()
-    for start in range(0, key.shape[0], 32):
-        end = min(start + 32, key.shape[0])
+    # Keep the chunk schedule independent of the Dynamo-marked token
+    # dimension. The DLC runner uses a fixed 256-token bucket, and empty tail
+    # slices become no-op index_copy updates for smaller buckets.
+    for start in range(0, 256, 32):
+        end = start + 32
         updates = torch.cat((key[start:end].float(), value[start:end].float()), dim=-1)
         updated = updated.index_copy(0, indices[start:end], updates)
     updated = updated[:rows].to(kv_cache.dtype)
@@ -295,7 +298,11 @@ class DlcAttentionBackendImpl(AttentionImpl):
         lengths = seq_lens.reshape(-1).to(torch.int32)
         num_reqs = table.shape[0]
         num_tokens = query_3d.shape[0]
-        token_ids = torch.arange(num_tokens, device=query.device, dtype=torch.int32)
+        # The DLC runner captures one static 256-token bucket. Keep the loop
+        # schedule independent of the symbolic bucket length, while allowing
+        # the final query chunk to retain its dynamic tail size.
+        bucket_tokens = 256 if block_size == 256 else num_tokens
+        token_ids = torch.arange(bucket_tokens, device=query.device, dtype=torch.int32)
         cache_capacity = table.shape[1] * block_size
         cache_positions = torch.arange(
             cache_capacity, device=query.device, dtype=torch.int32
@@ -304,10 +311,10 @@ class DlcAttentionBackendImpl(AttentionImpl):
         # sizes by processing one GQA group and at most 32 tokens at a time.
         heads_per_kv = self.num_heads // self.num_kv_heads
         chunks = []
-        for token_start in range(0, num_tokens, 32):
-            token_end = min(token_start + 32, num_tokens)
-            tokens = token_ids[token_start:token_end]
+        for token_start in range(0, bucket_tokens, 32):
+            token_end = token_start + 32
             query_chunk = query_3d[token_start:token_end]
+            tokens = token_ids.narrow(0, token_start, query_chunk.shape[0])
             attended_heads = []
             for kv_head in range(self.num_kv_heads):
                 head_start = kv_head * heads_per_kv
@@ -342,7 +349,7 @@ class DlcAttentionBackendImpl(AttentionImpl):
                 # and request accumulation within the SMEM allocation budget.
                 attended_heads.append(result.transpose(0, 1).to(query_3d.dtype))
             chunks.append(torch.cat(attended_heads, dim=1))
-        result = torch.cat(chunks, dim=0)
+        result = torch.cat(chunks, dim=0).narrow(0, 0, num_tokens)
         if output is not None:
             output.copy_(result.reshape_as(output))
             return output

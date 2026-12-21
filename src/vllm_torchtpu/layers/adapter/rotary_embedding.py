@@ -204,7 +204,13 @@ def _rotary_forward_fp32(
     so the rounded cache values are part of the reference numerics.
     """
     cos_sin_cache = self._match_cos_sin_cache_dtype(query)
-    positions = positions.flatten()
+    # vLLM's DLC runner already supplies a one-dimensional position vector.
+    # Calling flatten on that dynamic-marked tensor creates a shape guard that
+    # specializes the bucket length and then conflicts with the backed-shape
+    # guard emitted by the TPU compiler. Keep the identity path for DLC and
+    # retain flattening for the other TPU backends that may pass rank-2 tables.
+    if not is_dlc_backend():
+        positions = positions.flatten()
     num_tokens = positions.shape[0]
     cos_sin = cos_sin_cache.index_select(0, positions)
     cos, sin = cos_sin.chunk(2, dim=-1)
