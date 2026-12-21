@@ -97,34 +97,34 @@ def update_dlc_cache(
     value: torch.Tensor,
     kv_cache: torch.Tensor,
     slots: torch.Tensor,
+    slot_block_size: int | None = None,
 ) -> torch.Tensor:
     """Write K/V rows into a merged ``[B, H, T, 2D]`` cache."""
     num_blocks, num_heads, block_size, width = kv_cache.shape
-    rows = num_blocks * block_size
-    flat = kv_cache.permute(0, 2, 1, 3).reshape(rows, num_heads, width)
-    sink = torch.zeros_like(flat[:1])
-    padded = torch.cat((flat, sink), dim=0)
-    # Retain an explicit index-vector dimension until the final select. This
-    # avoids unresolved scatter index materializations in DLC compilation.
-    slot_columns = slots.reshape(-1, 1)
-    indices = torch.where(slot_columns >= 0, slot_columns, rows).select(1, 0).long()
-    # Keep the concatenation and scatter in FP32. The packed BF16 path can
-    # corrupt K/V values when both operations are fused by IREE.
-    # Limit per-dispatch temporary sizes for the static token buckets.
-    updated = padded.float()
+    # Keep the scatter in FP32, but update the existing flattened view in place
+    # so a short request does not copy an entire 256-token page through SMEM.
+    valid = slots >= 0
+    indices = torch.where(valid, slots, torch.zeros_like(slots)).long()
+    logical_block_size = block_size if slot_block_size is None else slot_block_size
+    block_indices = torch.div(indices, logical_block_size, rounding_mode="floor")
+    row_indices = torch.remainder(indices, logical_block_size)
+    old = kv_cache[block_indices, :, row_indices, :].float()
+    updates = torch.cat((key.float(), value.float()), dim=-1)
+    updates = torch.where(valid[:, None, None], updates, old)
     # Keep the chunk schedule independent of the Dynamo-marked token
     # dimension. The DLC runner uses a fixed 256-token bucket, and empty tail
     # slices become no-op index_copy updates for smaller buckets.
     for start in range(0, 256, 32):
         end = start + 32
-        updates = torch.cat((key[start:end].float(), value[start:end].float()), dim=-1)
-        updated = updated.index_copy(0, indices[start:end], updates)
-    updated = updated[:rows].to(kv_cache.dtype)
-    updated = updated.reshape(
-        num_blocks, block_size, num_heads, width
-    ).permute(0, 2, 1, 3)
-    kv_cache.copy_(updated)
-    return updated
+        chunk_valid = valid[start:end]
+        chunk_blocks = block_indices[start:end]
+        chunk_rows = row_indices[start:end]
+        chunk_old = kv_cache[chunk_blocks, :, chunk_rows, :].float()
+        chunk_updates = torch.where(
+            chunk_valid[:, None, None], updates[start:end], chunk_old
+        ).to(kv_cache.dtype)
+        kv_cache[chunk_blocks, :, chunk_rows, :] = chunk_updates
+    return kv_cache
 
 
 class DlcAttentionBackend(AttentionBackend):
@@ -293,7 +293,18 @@ class DlcAttentionBackendImpl(AttentionImpl):
             block_size,
             query_3d.shape[0],
         ).reshape(-1)
-        cache = update_dlc_cache(key_3d, value_3d, kv_cache, slots)
+        update_cache = (
+            kv_cache[:, :, :32, :]
+            if kv_cache.shape[2] == 256 and query_start_loc.shape[0] == 2
+            else kv_cache
+        )
+        cache = update_dlc_cache(
+            key_3d,
+            value_3d,
+            update_cache,
+            slots,
+            slot_block_size=block_size,
+        )
         table = block_tables.reshape(query_start_loc.shape[0] - 1, -1).to(torch.int32)
         starts = query_start_loc.reshape(-1).to(torch.int32)
         lengths = seq_lens.reshape(-1).to(torch.int32)
@@ -304,40 +315,60 @@ class DlcAttentionBackendImpl(AttentionImpl):
             cache_capacity, device=query.device, dtype=torch.int32
         )
         if num_reqs == 1:
+            # A one-page short bucket only needs the first 32 KV rows. Keeping
+            # the full 256-row page in the SDPA operand exceeds DLC SMEM by a
+            # few words during the slow memcpy lowering. Longer contexts use
+            # the existing paged path until their bucket-specific window is
+            # added.
+            single_capacity = 32 if block_size == 256 else cache_capacity
+            cache_positions = torch.arange(
+                single_capacity, device=query.device, dtype=torch.int32
+            )
             pages = table[0].to(torch.int64)
-            gathered = cache.index_select(0, pages).permute(1, 0, 2, 3)
+            gathered = cache.index_select(0, pages)[:, :, :single_capacity, :]
+            gathered = gathered.permute(1, 0, 2, 3)
             gathered = gathered.reshape(
-                self.num_kv_heads, cache_capacity, 2 * self.head_size
+                self.num_kv_heads, single_capacity, 2 * self.head_size
             )
             key_cache = gathered[..., : self.head_size].unsqueeze(0).float()
             value_cache = gathered[..., self.head_size :].unsqueeze(0).float()
-            query_positions = torch.arange(
-                num_tokens, device=query.device, dtype=torch.int32
-            )
-            valid = cache_positions[None, :] < lengths[0]
-            if self.use_causal_mask:
-                query_offset = lengths[0] - (starts[1] - starts[0])
-                absolute_query = query_offset + query_positions - starts[0]
-                valid = valid & (
-                    cache_positions[None, :] <= absolute_query[:, None]
+            chunks = []
+            for token_start in range(0, 256, 32):
+                token_end = token_start + 32
+                query_chunk = query_3d[token_start:token_end]
+                query_positions = torch.arange(
+                    token_start,
+                    token_start + query_chunk.shape[0],
+                    device=query.device,
+                    dtype=torch.int32,
                 )
-            with torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH):
-                result = F.scaled_dot_product_attention(
-                    query_3d.transpose(0, 1).unsqueeze(0).float(),
-                    key_cache,
-                    value_cache,
-                    attn_mask=valid,
-                    dropout_p=0.0,
-                    is_causal=False,
-                    scale=self.scale,
-                    enable_gqa=True,
-                ).squeeze(0).transpose(0, 1).to(query_3d.dtype)
-            belongs = (query_positions >= starts[0]) & (
-                query_positions < starts[1]
-            )
-            result = torch.where(
-                belongs[:, None, None], result, torch.zeros_like(result)
-            )
+                valid = cache_positions[None, :] < lengths[0]
+                if self.use_causal_mask:
+                    query_offset = lengths[0] - (starts[1] - starts[0])
+                    absolute_query = query_offset + query_positions - starts[0]
+                    valid = valid & (
+                        cache_positions[None, :] <= absolute_query[:, None]
+                    )
+                with torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH):
+                    chunk = F.scaled_dot_product_attention(
+                        query_chunk.transpose(0, 1).unsqueeze(0).float(),
+                        key_cache,
+                        value_cache,
+                        attn_mask=valid,
+                        dropout_p=0.0,
+                        is_causal=False,
+                        scale=self.scale,
+                        enable_gqa=True,
+                    ).squeeze(0).transpose(0, 1).to(query_3d.dtype)
+                belongs = (query_positions >= starts[0]) & (
+                    query_positions < starts[1]
+                )
+                chunks.append(
+                    torch.where(
+                        belongs[:, None, None], chunk, torch.zeros_like(chunk)
+                    )
+                )
+            result = torch.cat(chunks, dim=0).narrow(0, 0, num_tokens)
             if output is not None:
                 output.copy_(result.reshape_as(output))
                 return output
