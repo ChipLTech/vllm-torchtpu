@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from vllm_torchtpu.layers.adapter.custom_ops import dlc_kv_cache_op as dlc_kv_cache_op
 from vllm_torchtpu.layers.adapter.custom_ops import gdn_attention_op as gdn_attention_op
 from vllm_torchtpu.layers.adapter.custom_ops import kda_attention_op as kda_attention_op
 from vllm_torchtpu.layers.adapter.custom_ops import mla_attention_op as mla_attention_op

@@ -84,9 +84,9 @@ def derive_dlc_slots(
         page = page.clamp(min=0, max=table.shape[1] - 1)
         block = torch.zeros_like(tokens)
         for page_id in range(table.shape[1]):
-            block = block + (page == page_id).to(torch.int32) * table[
-                request_id, page_id
-            ]
+            block = (
+                block + (page == page_id).to(torch.int32) * table[request_id, page_id]
+            )
         slot = block * block_size + torch.remainder(position, block_size)
         slots = slots + belongs.to(torch.int32) * (slot + 1)
     return slots
@@ -198,9 +198,13 @@ class DlcAttentionBackend(AttentionBackend):
         cache_dtype_str: str | torch.dtype | None = None,
     ) -> int:
         dtype = kv_cache_dtype if cache_dtype_str is None else cache_dtype_str
-        return block_size * num_kv_heads * head_size * 2 * torch.empty(
-            (), dtype=_cache_dtype(dtype)
-        ).element_size()
+        return (
+            block_size
+            * num_kv_heads
+            * head_size
+            * 2
+            * torch.empty((), dtype=_cache_dtype(dtype)).element_size()
+        )
 
     @staticmethod
     def get_kv_cache_stride_order(
@@ -293,18 +297,26 @@ class DlcAttentionBackendImpl(AttentionImpl):
             block_size,
             query_3d.shape[0],
         ).reshape(-1)
-        update_cache = (
-            kv_cache[:, :, :32, :]
-            if kv_cache.shape[2] == 256 and query_start_loc.shape[0] == 2
-            else kv_cache
+        use_compact_kv = (
+            block_size == 256
+            and self.head_size == 128
+            and key_3d.dtype == torch.bfloat16
+            and self.num_kv_heads % 2 == 0
         )
-        cache = update_dlc_cache(
-            key_3d,
-            value_3d,
-            update_cache,
-            slots,
-            slot_block_size=block_size,
-        )
+        if use_compact_kv:
+            from vllm_torchtpu.layers.adapter.custom_ops.dlc_kv_cache_op import (
+                write_dlc_kv_cache,
+            )
+
+            cache = write_dlc_kv_cache(key_3d, value_3d, kv_cache, slots)
+            if (
+                cache.device.type == "tpu"
+                and hasattr(torch.ops, "tpu")
+                and hasattr(torch.ops.tpu, "_optimization_barrier")
+            ):
+                (cache,) = torch.ops.tpu._optimization_barrier([cache])
+        else:
+            cache = update_dlc_cache(key_3d, value_3d, kv_cache, slots)
         table = block_tables.reshape(query_start_loc.shape[0] - 1, -1).to(torch.int32)
         starts = query_start_loc.reshape(-1).to(torch.int32)
         lengths = seq_lens.reshape(-1).to(torch.int32)
@@ -325,7 +337,8 @@ class DlcAttentionBackendImpl(AttentionImpl):
                 single_capacity, device=query.device, dtype=torch.int32
             )
             pages = table[0].to(torch.int64)
-            gathered = cache.index_select(0, pages)[:, :, :single_capacity, :]
+            cache_view = cache[:, :, :single_capacity, :]
+            gathered = cache_view.index_select(0, pages)
             gathered = gathered.permute(1, 0, 2, 3)
             gathered = gathered.reshape(
                 self.num_kv_heads, single_capacity, 2 * self.head_size
@@ -350,23 +363,24 @@ class DlcAttentionBackendImpl(AttentionImpl):
                         cache_positions[None, :] <= absolute_query[:, None]
                     )
                 with torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH):
-                    chunk = F.scaled_dot_product_attention(
-                        query_chunk.transpose(0, 1).unsqueeze(0).float(),
-                        key_cache,
-                        value_cache,
-                        attn_mask=valid,
-                        dropout_p=0.0,
-                        is_causal=False,
-                        scale=self.scale,
-                        enable_gqa=True,
-                    ).squeeze(0).transpose(0, 1).to(query_3d.dtype)
-                belongs = (query_positions >= starts[0]) & (
-                    query_positions < starts[1]
-                )
-                chunks.append(
-                    torch.where(
-                        belongs[:, None, None], chunk, torch.zeros_like(chunk)
+                    chunk = (
+                        F.scaled_dot_product_attention(
+                            query_chunk.transpose(0, 1).unsqueeze(0).float(),
+                            key_cache,
+                            value_cache,
+                            attn_mask=valid,
+                            dropout_p=0.0,
+                            is_causal=False,
+                            scale=self.scale,
+                            enable_gqa=True,
+                        )
+                        .squeeze(0)
+                        .transpose(0, 1)
+                        .to(query_3d.dtype)
                     )
+                belongs = (query_positions >= starts[0]) & (query_positions < starts[1])
+                chunks.append(
+                    torch.where(belongs[:, None, None], chunk, torch.zeros_like(chunk))
                 )
             result = torch.cat(chunks, dim=0).narrow(0, 0, num_tokens)
             if output is not None:
@@ -406,8 +420,11 @@ class DlcAttentionBackendImpl(AttentionImpl):
                             cache_positions[None, :] <= query_position[:, None]
                         )
                     safe_valid = valid | (~belongs[:, None])
-                    gathered = cache[:, kv_head].float().index_select(0, pages).reshape(
-                        cache_capacity, 2 * self.head_size
+                    gathered = (
+                        cache[:, kv_head]
+                        .float()
+                        .index_select(0, pages)
+                        .reshape(cache_capacity, 2 * self.head_size)
                     )
                     k = gathered[:, : self.head_size]
                     v = gathered[:, self.head_size :]
