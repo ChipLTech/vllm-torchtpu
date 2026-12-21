@@ -16,6 +16,7 @@
 # unchanged apart from imports; see vllm_torchtpu/runner/vllm_v1/__init__.py.
 
 import math
+import os
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
@@ -38,6 +39,36 @@ from vllm.v1.utils import CpuGpuBuffer
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
+
+
+class _DlcHostInitializedBuffer:
+    """CpuGpuBuffer-compatible storage without a device zero-fill graph."""
+
+    def __init__(
+        self,
+        *size: int | torch.SymInt,
+        dtype: torch.dtype,
+        device: torch.device,
+        pin_memory: bool,
+        with_numpy: bool = True,
+    ) -> None:
+        self.cpu = torch.zeros(*size, dtype=dtype, device="cpu", pin_memory=pin_memory)
+        self.gpu = self.cpu.to(device)
+        if with_numpy:
+            if dtype == torch.bfloat16:
+                raise ValueError("BF16 buffers cannot expose a NumPy view")
+            self.np = self.cpu.numpy()
+
+    def copy_to_gpu(self, n: int | None = None) -> torch.Tensor:
+        cpu, gpu = self.cpu, self.gpu
+        if n is not None:
+            cpu, gpu = cpu[:n], gpu[:n]
+        return gpu.copy_(cpu, non_blocking=True)
+
+    def copy_to_cpu(self, n: int | None = None) -> torch.Tensor:
+        if n is None:
+            return self.cpu.copy_(self.gpu, non_blocking=True)
+        return self.cpu[:n].copy_(self.gpu[:n], non_blocking=True)
 
 
 def get_block_table_width(
@@ -255,6 +286,13 @@ class BlockTable:
     def _make_buffer(
         self, *size: int | torch.SymInt, dtype: torch.dtype
     ) -> CpuGpuBuffer:
+        if self.device.type == "tpu" and os.environ.get("TPU_BACKEND_TYPE") == "dlc":
+            return _DlcHostInitializedBuffer(
+                *size,
+                dtype=dtype,
+                device=self.device,
+                pin_memory=self.pin_memory,
+            )  # type: ignore[return-value]
         return CpuGpuBuffer(
             *size, dtype=dtype, device=self.device, pin_memory=self.pin_memory
         )
