@@ -346,8 +346,15 @@ class DlcAttentionBackendImpl(AttentionImpl):
             key_cache = gathered[..., : self.head_size].unsqueeze(0).float()
             value_cache = gathered[..., self.head_size :].unsqueeze(0).float()
             chunks = []
-            for token_start in range(0, 256, 32):
-                token_end = token_start + 32
+            # The runner normally supplies a padded token bucket. Small
+            # direct calls and warmup traces can still contain fewer than 256
+            # tokens. Do not lower empty SDPA calls for the unused tail. DLC
+            # creates one executable per call, and an empty query tile can
+            # leave the combined executable waiting at runtime.
+            num_chunks = (num_tokens + 31) // 32
+            for chunk_id in range(num_chunks):
+                token_start = chunk_id * 32
+                token_end = min(token_start + 32, num_tokens)
                 query_chunk = query_3d[token_start:token_end]
                 query_positions = torch.arange(
                     token_start,
