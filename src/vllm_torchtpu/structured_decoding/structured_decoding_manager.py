@@ -13,6 +13,7 @@
 # limitations under the License.
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING
 
@@ -49,19 +50,43 @@ class StructuredDecodingManager:
             pin_memory=PIN_MEMORY,
         )
         self.device = runner.device
-        # Pre-allocate directly on device to avoid repeated host-to-device transfers
-        # every step
-        self.structured_decode_arange = torch.arange(
-            0, 32, dtype=torch.int32, device=self.device
+
+        def device_constant(shape: tuple[int, ...], value: bool) -> torch.Tensor:
+            if (
+                self.device.type == "tpu"
+                and os.environ.get("TPU_BACKEND_TYPE") == "dlc"
+            ):
+                host = torch.full(shape, value, dtype=torch.bool)
+                return host.to(self.device)
+            return torch.full(shape, value, dtype=torch.bool, device=self.device)
+
+        def device_zeros(shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
+            if (
+                self.device.type == "tpu"
+                and os.environ.get("TPU_BACKEND_TYPE") == "dlc"
+            ):
+                return torch.zeros(shape, dtype=dtype).to(self.device)
+            return torch.zeros(shape, dtype=dtype, device=self.device)
+
+        # This is a fixed 32-element index used by structured decoding. DLC
+        # should receive it through the ordinary H2D path instead of creating
+        # an IREE arange executable during Runner initialization.
+        if self.device.type == "tpu" and os.environ.get("TPU_BACKEND_TYPE") == "dlc":
+            self.structured_decode_arange = torch.arange(
+                0, 32, dtype=torch.int32
+            ).to(self.device)
+        else:
+            self.structured_decode_arange = torch.arange(
+                0, 32, dtype=torch.int32, device=self.device
+            )
+        self.device_all_true_require = device_constant(
+            (runner.max_num_reqs, 1), True
         )
-        self.device_all_true_require = torch.ones(
-            (runner.max_num_reqs, 1), dtype=torch.bool, device=self.device
+        self.device_all_false_require = device_constant(
+            (runner.max_num_reqs, 1), False
         )
-        self.device_all_false_require = torch.zeros(
-            (runner.max_num_reqs, 1), dtype=torch.bool, device=self.device
-        )
-        self.device_dummy_bitmask = torch.zeros(
-            (runner.max_num_reqs, num_words), dtype=torch.int32, device=self.device
+        self.device_dummy_bitmask = device_zeros(
+            (runner.max_num_reqs, num_words), torch.int32
         )
         self.max_num_spec_tokens = (
             runner.speculative_config.num_speculative_tokens
