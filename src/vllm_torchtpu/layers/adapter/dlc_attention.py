@@ -13,8 +13,6 @@ from __future__ import annotations
 from typing import Any, ClassVar
 
 import torch
-from torch.nn import functional as F
-from torch.nn.attention import SDPBackend, sdpa_kernel
 from vllm.config import VllmConfig
 from vllm.v1.attention.backend import (
     AttentionBackend,
@@ -71,24 +69,26 @@ def derive_dlc_slots(
     num_reqs = starts.shape[0] - 1
     table = block_tables.reshape(num_reqs, -1).to(dtype=torch.int32)
     tokens = torch.arange(num_tokens, device=starts.device, dtype=torch.int32)
-    request_ids = torch.arange(num_reqs, device=starts.device, dtype=torch.int32)
-    belongs = (
-        (tokens[:, None] >= starts[:-1][None, :])
-        & (tokens[:, None] < starts[1:][None, :])
-    )
-    request = (belongs.to(torch.int32) * request_ids[None, :]).sum(dim=1)
-    safe_request = request.clamp(min=0, max=max(num_reqs - 1, 0))
-    request_start = starts[safe_request]
-    request_end = starts[safe_request + 1]
-    query_length = request_end - request_start
-    position = lengths[safe_request] - query_length + tokens - request_start
-    page = torch.div(position, block_size, rounding_mode="floor")
-    page = page.clamp(min=0, max=max(table.shape[1] - 1, 0))
-    table_index = safe_request * table.shape[1] + page
-    block = table.reshape(-1).index_select(0, table_index.to(torch.int64))
-    slot = block * block_size + torch.remainder(position, block_size)
-    valid = belongs.any(dim=1) & (position >= 0)
-    return torch.where(valid, slot, torch.full_like(slot, -1))
+    # DLC's packed layout can miscompile the broadcast/reduce and gather
+    # combination used to find the owning request. Static request and page
+    # loops keep the selection in scalar i32 arithmetic, with one contribution
+    # per live token. Padded tokens retain the initial -1 sentinel.
+    slots = torch.full_like(tokens, -1)
+    for request_id in range(num_reqs):
+        start = starts[request_id]
+        end = starts[request_id + 1]
+        position = lengths[request_id] - (end - start) + tokens - start
+        belongs = (tokens >= start) & (tokens < end) & (position >= 0)
+        page = torch.div(position, block_size, rounding_mode="floor")
+        page = page.clamp(min=0, max=table.shape[1] - 1)
+        block = torch.zeros_like(tokens)
+        for page_id in range(table.shape[1]):
+            block = block + (page == page_id).to(torch.int32) * table[
+                request_id, page_id
+            ]
+        slot = block * block_size + torch.remainder(position, block_size)
+        slots = slots + belongs.to(torch.int32) * (slot + 1)
+    return slots
 
 
 def update_dlc_cache(
@@ -103,11 +103,19 @@ def update_dlc_cache(
     flat = kv_cache.permute(0, 2, 1, 3).reshape(rows, num_heads, width)
     sink = torch.zeros_like(flat[:1])
     padded = torch.cat((flat, sink), dim=0)
-    slots_flat = slots.reshape(-1)
-    sink_offset = (slots_flat < 0).to(torch.int32) * (rows + 1)
-    indices = (slots_flat + sink_offset).to(torch.int64)
-    updates = torch.cat((key, value), dim=-1)
-    updated = padded.index_copy(0, indices, updates)[:rows]
+    # Retain an explicit index-vector dimension until the final select. This
+    # avoids unresolved scatter index materializations in DLC compilation.
+    slot_columns = slots.reshape(-1, 1)
+    indices = torch.where(slot_columns >= 0, slot_columns, rows).select(1, 0).long()
+    # Keep the concatenation and scatter in FP32. The packed BF16 path can
+    # corrupt K/V values when both operations are fused by IREE.
+    # Limit per-dispatch temporary sizes for the static token buckets.
+    updated = padded.float()
+    for start in range(0, key.shape[0], 32):
+        end = min(start + 32, key.shape[0])
+        updates = torch.cat((key[start:end].float(), value[start:end].float()), dim=-1)
+        updated = updated.index_copy(0, indices[start:end], updates)
+    updated = updated[:rows].to(kv_cache.dtype)
     updated = updated.reshape(
         num_blocks, block_size, num_heads, width
     ).permute(0, 2, 1, 3)
@@ -292,41 +300,49 @@ class DlcAttentionBackendImpl(AttentionImpl):
         cache_positions = torch.arange(
             cache_capacity, device=query.device, dtype=torch.int32
         )
-        q = query_3d.transpose(0, 1).unsqueeze(0)
-        result = torch.zeros_like(query_3d)
-
-        for request_id in range(num_reqs):
-            pages = table[request_id].to(torch.int64)
-            gathered = cache.index_select(0, pages)
-            gathered = gathered.permute(1, 0, 2, 3).reshape(
-                self.num_kv_heads, cache_capacity, 2 * self.head_size
-            )
-            k = gathered[..., : self.head_size].unsqueeze(0).float()
-            v = gathered[..., self.head_size :].unsqueeze(0).float()
-            start = starts[request_id]
-            end = starts[request_id + 1]
-            seq_len = lengths[request_id]
-            belongs = (token_ids >= start) & (token_ids < end)
-            query_position = seq_len - (end - start) + token_ids - start
-            valid = cache_positions[None, :] < seq_len
-            if self.use_causal_mask:
-                valid = valid & (
-                    cache_positions[None, :] <= query_position[:, None]
-                )
-            safe_valid = valid | (~belongs[:, None])
-            with sdpa_kernel(SDPBackend.MATH):
-                attended = F.scaled_dot_product_attention(
-                    q.float(),
-                    k,
-                    v,
-                    attn_mask=safe_valid,
-                    dropout_p=0.0,
-                    is_causal=False,
-                    scale=self.scale,
-                    enable_gqa=True,
-                ).squeeze(0).transpose(0, 1).to(query_3d.dtype)
-            result = torch.where(belongs[:, None, None], attended, result)
-
+        # Each group of query heads shares one KV head. Bound intermediate
+        # sizes by processing one GQA group and at most 32 tokens at a time.
+        heads_per_kv = self.num_heads // self.num_kv_heads
+        chunks = []
+        for token_start in range(0, num_tokens, 32):
+            token_end = min(token_start + 32, num_tokens)
+            tokens = token_ids[token_start:token_end]
+            query_chunk = query_3d[token_start:token_end]
+            attended_heads = []
+            for kv_head in range(self.num_kv_heads):
+                head_start = kv_head * heads_per_kv
+                head_end = head_start + heads_per_kv
+                q = query_chunk[:, head_start:head_end].transpose(0, 1).float()
+                result = torch.zeros_like(q)
+                for request_id in range(num_reqs):
+                    pages = table[request_id].to(torch.int64)
+                    start = starts[request_id]
+                    end = starts[request_id + 1]
+                    seq_len = lengths[request_id]
+                    belongs = (tokens >= start) & (tokens < end)
+                    query_position = seq_len - (end - start) + tokens - start
+                    valid = cache_positions[None, :] < seq_len
+                    if self.use_causal_mask:
+                        valid = valid & (
+                            cache_positions[None, :] <= query_position[:, None]
+                        )
+                    safe_valid = valid | (~belongs[:, None])
+                    gathered = cache[:, kv_head].float().index_select(0, pages).reshape(
+                        cache_capacity, 2 * self.head_size
+                    )
+                    k = gathered[:, : self.head_size]
+                    v = gathered[:, self.head_size :]
+                    scores = (q @ k.transpose(0, 1)) * self.scale
+                    # Arithmetic masks avoid the packed broadcast select
+                    # lowering, which can corrupt a fused DLC boolean mask.
+                    scores = scores - (~safe_valid).float()[None, :, :] * 1e9
+                    attended = scores.softmax(dim=-1) @ v
+                    result = result + attended * belongs[None, :, None].float()
+                # Convert each group before concatenation to keep the cast
+                # and request accumulation within the SMEM allocation budget.
+                attended_heads.append(result.transpose(0, 1).to(query_3d.dtype))
+            chunks.append(torch.cat(attended_heads, dim=1))
+        result = torch.cat(chunks, dim=0)
         if output is not None:
             output.copy_(result.reshape_as(output))
             return output

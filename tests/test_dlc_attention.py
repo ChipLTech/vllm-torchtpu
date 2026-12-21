@@ -8,6 +8,7 @@ from vllm_torchtpu.layers.adapter.dlc_attention import (
     DlcAttentionBackend,
     DlcAttentionBackendImpl,
     derive_dlc_slots,
+    update_dlc_cache,
 )
 
 
@@ -157,3 +158,55 @@ def test_dlc_forward_handles_dummy_profile_run() -> None:
     )
     assert returned is output
     torch.testing.assert_close(output, torch.zeros_like(output))
+
+
+def test_dlc_cache_update_preserves_prefix_across_token_chunks() -> None:
+    generator = torch.Generator(device="cpu").manual_seed(18)
+    cache = torch.randn(4, 2, 64, 16, generator=generator).bfloat16()
+    key = torch.randn(48, 2, 8, generator=generator).bfloat16()
+    value = torch.randn(48, 2, 8, generator=generator).bfloat16()
+    # Cross a physical block boundary and exercise padding in both chunks.
+    slots = torch.arange(48, dtype=torch.int32) + 40
+    slots[::7] = -1
+    expected = cache.clone()
+    for token, slot in enumerate(slots.tolist()):
+        if slot >= 0:
+            expected[slot // 64, :, slot % 64, :8] = key[token]
+            expected[slot // 64, :, slot % 64, 8:] = value[token]
+    returned = update_dlc_cache(key, value, cache, slots)
+    torch.testing.assert_close(cache, expected, rtol=0, atol=0)
+    torch.testing.assert_close(returned, expected, rtol=0, atol=0)
+
+
+def test_dlc_attention_mixed_requests_across_token_chunks() -> None:
+    generator = torch.Generator(device="cpu").manual_seed(19)
+    query = torch.randn(64, 4, 8, generator=generator)
+    key = torch.randn(64, 2, 8, generator=generator)
+    value = torch.randn(64, 2, 8, generator=generator)
+    cache = torch.randn(12, 2, 32, 16, generator=generator)
+    metadata = SimpleNamespace(
+        block_tables=torch.tensor([1, 4, 2, 5, 3, 6, 0, 0], dtype=torch.int32),
+        seq_lens=torch.tensor([35, 37, 18, 0], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 1, 32, 50, 50], dtype=torch.int32),
+    )
+    initial = cache.clone()
+    expected_cache = initial.clone()
+    table = metadata.block_tables.reshape(4, 2)
+    for req in range(4):
+        start = int(metadata.query_start_loc[req])
+        end = int(metadata.query_start_loc[req + 1])
+        prefix = int(metadata.seq_lens[req]) - (end - start)
+        for token in range(start, end):
+            pos = prefix + token - start
+            block = int(table[req, pos // 32])
+            expected_cache[block, :, pos % 32, :8] = key[token]
+            expected_cache[block, :, pos % 32, 8:] = value[token]
+    scale = 8**-0.5
+    impl = DlcAttentionBackendImpl(4, 8, scale, 2, None, None, "float32")
+    actual = impl.forward(None, query, key, value, cache, metadata)
+    expected = _reference_attention(
+        query, expected_cache, metadata.seq_lens, metadata.query_start_loc,
+        table, scale,
+    )
+    torch.testing.assert_close(cache, expected_cache, rtol=0, atol=0)
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
