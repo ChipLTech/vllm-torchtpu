@@ -4275,6 +4275,20 @@ class TPUModelRunner(GPUModelRunner):
                 self._cached_logits_indices = logits_indices
                 self._cached_request_distribution = request_distribution
 
+        # BlockTable already owns a device slot-mapping buffer. Populate it
+        # once per step and pass the mapping through AttentionMetadata so DLC
+        # Attention does not reconstruct it inside every compiled layer.
+        # Keep this on the DLC path because the existing TPU kernels derive
+        # their own mapping and do not consume this metadata field.
+        if is_dlc_backend() and not self.uses_mrope:
+            block_table = self.input_batch.block_table
+            if hasattr(block_table, "compute_slot_mapping"):
+                block_table.compute_slot_mapping(
+                    num_reqs,
+                    query_start_loc[: num_reqs + 1],
+                    self.position_ids[:local_total_num_scheduled_tokens],
+                )
+
         # Compact-mamba: per-request recurrent-slot ids for this chunk. Only
         # built for hybrid models (slot pool initialized in
         # initialize_kv_cache); None otherwise so non-mamba models are

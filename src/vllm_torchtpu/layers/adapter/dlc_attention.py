@@ -290,13 +290,16 @@ class DlcAttentionBackendImpl(AttentionImpl):
             return result.reshape_as(query)
 
         block_size = kv_cache.shape[2]
-        slots = derive_dlc_slots(
-            block_tables,
-            seq_lens,
-            query_start_loc,
-            block_size,
-            query_3d.shape[0],
-        ).reshape(-1)
+        slots = getattr(attn_metadata, "slot_mapping", None)
+        if slots is None:
+            slots = derive_dlc_slots(
+                block_tables,
+                seq_lens,
+                query_start_loc,
+                block_size,
+                query_3d.shape[0],
+            )
+        slots = slots.reshape(-1)[: query_3d.shape[0]]
         use_compact_kv = (
             block_size == 256
             and self.head_size == 128

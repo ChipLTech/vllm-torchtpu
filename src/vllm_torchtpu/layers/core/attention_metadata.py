@@ -105,6 +105,7 @@ class HostScheduleSnapshot:
         "block_tables",
         "seq_lens",
         "query_start_loc",
+        "slot_mapping",
         "request_distribution",
         "mamba_state_indices",
         "mamba_slot_read_offsets",
@@ -132,6 +133,11 @@ class AttentionMetadata:
     seq_lens: jax.Array | torch.Tensor | None = None
     # (max_num_seqs + 1,)
     query_start_loc: jax.Array | torch.Tensor | None = None
+    # (padded_total_num_scheduled_tokens,) physical KV slot for each token.
+    # TPUModelRunner fills this from BlockTable before metadata construction.
+    # DLC Attention consumes it directly to avoid rebuilding the mapping in
+    # every compiled layer.
+    slot_mapping: jax.Array | torch.Tensor | None = None
     # (3,)
     request_distribution: jax.Array | torch.Tensor | None = None
     # (max_num_seqs,) int32 - physical slot id in the mamba kv-cache for the
@@ -762,6 +768,11 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
             block_tables=block_tables_dev,
             seq_lens=ctx.seq_lens,
             query_start_loc=ctx.query_start_loc,
+            slot_mapping=(
+                block_table_obj.slot_mapping.gpu[: input_positions.shape[0]]
+                if hasattr(block_table_obj, "slot_mapping")
+                else None
+            ),
             request_distribution=ctx.request_distribution,
             mamba_state_indices=mamba_state_indices,
             mamba_slot_read_offsets=mamba_slot_read_offsets,
