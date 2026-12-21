@@ -1384,14 +1384,17 @@ class TpuPlatform(Platform):
         # model hooks run before this, in VllmConfig.try_verify_and_update_config.
         if compilation_config.splitting_ops is None:
             compilation_config.splitting_ops = []
-        if (
-            is_dlc_backend()
-            and "torchtpu::reshape_and_cache_kv_heads_"
-            not in compilation_config.splitting_ops
-        ):
-            compilation_config.splitting_ops.append(
-                "torchtpu::reshape_and_cache_kv_heads_"
-            )
+        if is_dlc_backend():
+            # Qwen3-0.6B uses four explicit 2-head compact calls, while
+            # models whose KV-head count is already handled by one call use
+            # the grouped operator. Both mutate the persistent cache and must
+            # be visible as graph boundaries before read-only Attention.
+            for op_name in (
+                "torchtpu::reshape_and_cache_kv_",
+                "torchtpu::reshape_and_cache_kv_heads_",
+            ):
+                if op_name not in compilation_config.splitting_ops:
+                    compilation_config.splitting_ops.append(op_name)
 
         # Kernel-iteration mode splits the compiled graph at the Pallas RPA
         # custom ops so they execute eagerly outside the compiled pieces.
