@@ -25,7 +25,12 @@ from jax.typing import DTypeLike
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.tpu_vfio import count_vfio_tpu_chips, resolve_tpu_type
+from vllm_torchtpu.tpu_vfio import (
+    count_vfio_tpu_chips,
+    dlc_visible_device_ids,
+    is_dlc_backend,
+    resolve_tpu_type,
+)
 
 logger = init_logger(__name__)
 
@@ -58,6 +63,8 @@ def get_tpu_metadata(key: str = "") -> str:
 
 
 def get_tpu_type() -> str | None:
+    if is_dlc_backend():
+        return "dlc"
     return resolve_tpu_type(lambda: get_tpu_metadata(key="accelerator-type"))
 
 
@@ -240,6 +247,8 @@ def get_num_cores_per_chip() -> int:
 
 
 def get_num_chips() -> int:
+    if is_dlc_backend():
+        return len(dlc_visible_device_ids())
     # Linux DRM accel / NVIDIA >= 570.x drivers expose /dev/accel as a
     # directory (/dev/accel/accel0), whereas TPU nodes expose char devices
     # (/dev/accel0, ...).

@@ -28,6 +28,19 @@ from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
 
+
+def is_dlc_backend() -> bool:
+    return os.environ.get("TPU_BACKEND_TYPE", "").lower() == "dlc"
+
+
+def dlc_visible_device_ids() -> tuple[int, ...]:
+    """Physical DLC device IDs selected for this engine."""
+    visible = os.environ.get("DLC_VISIBLE_DEVICES", "")
+    if not visible:
+        raise ValueError("Set DLC_VISIBLE_DEVICES to the devices assigned to vLLM")
+    return tuple(int(device.strip()) for device in visible.split(","))
+
+
 TPU_PCI_VENDOR_ID = "0x1ae0"
 
 # Google TPU PCI device IDs mapped to canonical accelerator prefixes (matching

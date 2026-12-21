@@ -72,6 +72,7 @@ from vllm_torchtpu.platforms.tpu_block_size_utils import (
 from vllm_torchtpu.spec_decode.dflash2_architectures import (
     CANDIDATE_HEAD_DRAFT_ARCHITECTURES,
 )
+from vllm_torchtpu.tpu_vfio import is_dlc_backend
 from vllm_torchtpu.worker import cpu_pinning
 
 if TYPE_CHECKING:
@@ -782,7 +783,9 @@ class TpuPlatform(Platform):
     dispatch_key: str = "PrivateUse1"
     ray_device_key: str = "TPU"
     dist_backend: str = "tpu_dist"
-    device_control_env_var: str = "TPU_VISIBLE_CHIPS"
+    device_control_env_var: str = (
+        "DLC_VISIBLE_DEVICES" if is_dlc_backend() else "TPU_VISIBLE_CHIPS"
+    )
     simple_compile_backend: str = "tpu"
     _is_hybrid: bool = False
 
@@ -869,6 +872,8 @@ class TpuPlatform(Platform):
         installing the priorities from ``get_default_ir_op_priority``.
         """
         super().import_ir_kernels()
+        if is_dlc_backend():
+            return
         import vllm_torchtpu.layers.adapter.ir_ops  # noqa: F401
 
     @classmethod
@@ -882,6 +887,8 @@ class TpuPlatform(Platform):
         """
         from vllm.config.kernel import IrOpPriorityConfig
 
+        if is_dlc_backend():
+            return IrOpPriorityConfig.with_default(["native"])
         from vllm_torchtpu.layers.adapter.ir_ops import TPU_IR_PROVIDER
 
         return IrOpPriorityConfig.with_default(
@@ -981,6 +988,8 @@ class TpuPlatform(Platform):
         """
         os.environ.setdefault("TORCH_TPU_XPROF_SESSION_ID", str(time.time_ns()))
 
+        if is_dlc_backend():
+            return
         if world_size == 1:
             os.environ.pop("WORLD_SIZE", None)
             return
@@ -1066,6 +1075,8 @@ class TpuPlatform(Platform):
 
     @classmethod
     def get_device_name(cls, device_id: int = 0) -> str:
+        if is_dlc_backend():
+            return "DLC"
         return hardware.get_tpu_device_name()
 
     @classmethod
@@ -1077,6 +1088,8 @@ class TpuPlatform(Platform):
 
     @classmethod
     def get_device_total_memory(cls, device_id: int = 0) -> int:
+        if is_dlc_backend():
+            return torch.accelerator.get_memory_info(device_id)[1]
         raise NotImplementedError
 
     @classmethod

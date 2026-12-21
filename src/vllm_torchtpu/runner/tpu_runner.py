@@ -276,6 +276,7 @@ from vllm_torchtpu.spec_decode.utils import (
 )
 from vllm_torchtpu.structured_decoding import StructuredDecodingManager
 from vllm_torchtpu.tpu_info import get_libtpu_version, get_tpu_library_path
+from vllm_torchtpu.tpu_vfio import is_dlc_backend
 from vllm_torchtpu.tracing.annotation import TraceAnnotation
 from vllm_torchtpu.tracing.options import resolve_profile_dir_and_opts
 from vllm_torchtpu.tracing.utils import (
@@ -1872,7 +1873,11 @@ class TPUModelRunner(GPUModelRunner):
                 "position-indexed rope cache, nothing was truncated"
             )
 
-    def _create_mesh_for_parallelism(self) -> Mesh:
+    def _create_mesh_for_parallelism(self) -> Mesh | None:
+        if is_dlc_backend():
+            # TorchTPU owns the DLC PJRT client. Creating another client via
+            # JAX would open the same device independently.
+            return None
         local_devices = list(jax.local_devices())
         if not local_devices:
             raise ValueError("No TPU devices are visible to create JAX mesh.")

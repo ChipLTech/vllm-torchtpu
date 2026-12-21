@@ -23,7 +23,7 @@ from jax.sharding import Mesh
 class VllmModelWrapperContext:
     # TODO need discussion, ullm use this context to manager kv_caches
     # while vllm binds the KV cache to the attention layer
-    mesh: Mesh
+    mesh: Mesh | None
     kv_caches: list[torch.Tensor] | None = None
     layer_name_to_kvcache_index: dict[str, int] | None = None
     vllm_config: object | None = None
@@ -71,7 +71,7 @@ def get_pallas_op_mesh() -> Mesh | None:
 def set_vllm_model_wrapper_context(
     *,
     kv_caches: list[torch.Tensor] | None = None,
-    mesh: Mesh,
+    mesh: Mesh | None,
     layer_name_to_kvcache_index: dict[str, int] | None = None,
     vllm_config: object | None = None,
     kv_cache_bundle: torch.Tensor | None = None,

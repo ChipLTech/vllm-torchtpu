@@ -18,7 +18,7 @@ import os
 # while the package's own __init__ is still running.
 from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.tpu_vfio import resolve_tpu_type
+from vllm_torchtpu.tpu_vfio import is_dlc_backend, resolve_tpu_type
 
 logger = init_logger(__name__)
 
@@ -134,6 +134,8 @@ def _fetch_tpu_type_from_metadata() -> str | None:
 
 
 def _resolve_sc_offload_threshold_bytes() -> int | None:
+    if is_dlc_backend():
+        return None
     # An explicit value wins, with 0 meaning no flag. None (the variable
     # was unset or "auto") falls through to the chip-family table below.
     override = envs.SC_ALLREDUCE_ALLGATHER_OFFLOAD_MIN_BYTES

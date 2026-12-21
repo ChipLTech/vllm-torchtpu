@@ -34,8 +34,12 @@ def _log_tpu_info() -> None:
 
     from vllm_torchtpu import tpu_info as ti
     from vllm_torchtpu.logger import init_logger
+    from vllm_torchtpu.tpu_vfio import dlc_visible_device_ids, is_dlc_backend
 
     logger = init_logger(__name__)
+    if is_dlc_backend():
+        logger.info("DLC info: visible_devices=%s", dlc_visible_device_ids())
+        return
     try:
         logger.info(
             "TPU info: node_name=%s | tpu_type=%s | worker_id=%s | "
