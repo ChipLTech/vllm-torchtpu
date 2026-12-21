@@ -549,6 +549,14 @@ def _pad_and_stage_substitution_indices(
 logger = init_logger(__name__)
 
 
+def _dlc_device_ones(
+    shape: tuple[int, ...], dtype: torch.dtype, device: torch.device
+) -> torch.Tensor:
+    if device.type == "tpu" and os.environ.get("TPU_BACKEND_TYPE") == "dlc":
+        return torch.ones(shape, dtype=dtype).to(device)
+    return torch.ones(shape, dtype=dtype, device=device)
+
+
 def _rotate_precompile_sweep(items: Collection[Any], sweep: str) -> list[Any]:
     """Start this local rank at its own share of a precompile sweep.
 
@@ -8396,10 +8404,8 @@ class TPUModelRunner(GPUModelRunner):
                     dtype=self._hidden_states_dtype,
                     device=self.device,
                 )
-                dummy_temperatures = torch.ones(
-                    (num_reqs, 1),
-                    dtype=torch.float32,
-                    device=self.device,
+                dummy_temperatures = _dlc_device_ones(
+                    (num_reqs, 1), torch.float32, self.device
                 )
                 dummy_top_k = torch.full(
                     (num_reqs, 1), 64, dtype=torch.int32, device=self.device
@@ -8553,15 +8559,15 @@ class TPUModelRunner(GPUModelRunner):
                 self.num_reqs_paddings, "sample_from_logits"
             ):
                 dummy_logits = self._dummy_logits(num_reqs)
-                dummy_temperatures = torch.ones(
-                    (num_reqs, 1), dtype=self._hidden_states_dtype
-                ).to(self.device)
+                dummy_temperatures = _dlc_device_ones(
+                    (num_reqs, 1), self._hidden_states_dtype, self.device
+                )
                 dummy_u = torch.rand_like(dummy_logits, dtype=torch.float32)
                 dummy_top_k = torch.zeros((num_reqs, 1), dtype=torch.int32).to(
                     self.device
                 )
-                dummy_top_p = torch.ones((num_reqs, 1), dtype=torch.float32).to(
-                    self.device
+                dummy_top_p = _dlc_device_ones(
+                    (num_reqs, 1), torch.float32, self.device
                 )
                 # (all_greedy, topk_candidates, apply_topk_topp): each graph the
                 # random path picks from (random_sampler_variants; per step,
@@ -8980,8 +8986,8 @@ class TPUModelRunner(GPUModelRunner):
                 warm_top_k = torch.zeros((num_tokens, 1), dtype=torch.int32).to(
                     self.device
                 )
-                warm_top_p = torch.ones((num_tokens, 1), dtype=torch.float32).to(
-                    self.device
+                warm_top_p = _dlc_device_ones(
+                    (num_tokens, 1), torch.float32, self.device
                 )
                 warm_recover_u = torch.zeros(
                     (num_tokens, self.vocab_size),
