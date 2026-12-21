@@ -19,6 +19,7 @@
 # vllm_torchtpu/runner/vllm_v1/__init__.py.
 
 
+import os
 import threading
 import time
 from collections.abc import Callable, Sequence
@@ -114,7 +115,10 @@ from vllm_torchtpu.runner.vllm_v1.utils import (
     get_next_input_positions_tensor,
     reorder_batch_to_split_decodes_and_prefills,
 )
-from vllm_torchtpu.runner.vllm_v1.worker.block_table import SlotMappingMode
+from vllm_torchtpu.runner.vllm_v1.worker.block_table import (
+    SlotMappingMode,
+    _DlcHostInitializedBuffer,
+)
 from vllm_torchtpu.runner.vllm_v1.worker.ec_connector_model_runner_mixin import (
     ECConnectorModelRunnerMixin,
 )
@@ -129,6 +133,14 @@ if TYPE_CHECKING:
 
 
 logger = init_logger(__name__)
+
+
+def _dlc_device_zeros(
+    shape: tuple[int, ...], dtype: torch.dtype, device: torch.device
+) -> torch.Tensor:
+    if device.type == "tpu" and os.environ.get("TPU_BACKEND_TYPE") == "dlc":
+        return torch.zeros(shape, dtype=dtype).to(device)
+    return torch.zeros(shape, dtype=dtype, device=device)
 
 
 class GPUModelRunner(LoRAModelRunnerMixin, ECConnectorModelRunnerMixin):
@@ -333,23 +345,23 @@ class GPUModelRunner(LoRAModelRunnerMixin, ECConnectorModelRunnerMixin):
 
         # Persistent buffers for CUDA graphs.
         self.input_ids = self._make_buffer(self.max_num_tokens, dtype=torch.int32)
-        self.positions = torch.zeros(
-            self.max_num_tokens, dtype=torch.int64, device=self.device
+        self.positions = _dlc_device_zeros(
+            (self.max_num_tokens,), torch.int64, self.device
         )
-        self.is_padding = torch.zeros(
-            self.max_num_tokens, dtype=torch.bool, device=self.device
+        self.is_padding = _dlc_device_zeros(
+            (self.max_num_tokens,), torch.bool, self.device
         )
         self.query_start_loc = self._make_buffer(
             self.max_num_reqs + 1, dtype=torch.int32
         )
-        self.seq_lens = torch.zeros(
-            self.max_num_reqs, dtype=torch.int32, device=self.device
+        self.seq_lens = _dlc_device_zeros(
+            (self.max_num_reqs,), torch.int32, self.device
         )
         self.optimistic_seq_lens_cpu = torch.zeros(
             self.max_num_reqs, dtype=torch.int32, pin_memory=PIN_MEMORY
         )
-        self.num_computed_tokens = torch.zeros(
-            self.max_num_reqs, dtype=torch.int32, device=self.device
+        self.num_computed_tokens = _dlc_device_zeros(
+            (self.max_num_reqs,), torch.int32, self.device
         )
         self.prev_num_draft_tokens = self._make_buffer(
             self.max_num_reqs, dtype=torch.int32
@@ -520,6 +532,14 @@ class GPUModelRunner(LoRAModelRunnerMixin, ECConnectorModelRunnerMixin):
     def _make_buffer(
         self, *size: int | torch.SymInt, dtype: torch.dtype, numpy: bool = True
     ) -> CpuGpuBuffer:
+        if self.device.type == "tpu" and os.environ.get("TPU_BACKEND_TYPE") == "dlc":
+            return _DlcHostInitializedBuffer(
+                *size,
+                dtype=dtype,
+                device=self.device,
+                pin_memory=PIN_MEMORY,
+                with_numpy=numpy,
+            )  # type: ignore[return-value]
         return CpuGpuBuffer(
             *size,
             dtype=dtype,
