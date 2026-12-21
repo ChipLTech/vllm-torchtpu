@@ -557,6 +557,30 @@ def _dlc_device_ones(
     return torch.ones(shape, dtype=dtype, device=device)
 
 
+@contextmanager
+def _dlc_host_model_constants():
+    """Avoid device-fill executables from third-party model constructors."""
+    if os.environ.get("TPU_BACKEND_TYPE") != "dlc":
+        yield
+        return
+
+    original_ones = torch.ones
+
+    def host_ones(*args: Any, **kwargs: Any) -> torch.Tensor:
+        device = kwargs.get("device")
+        if isinstance(device, torch.device) and device.type == "tpu":
+            kwargs = dict(kwargs)
+            kwargs.pop("device")
+            return original_ones(*args, **kwargs).to(device)
+        return original_ones(*args, **kwargs)
+
+    torch.ones = host_ones  # type: ignore[assignment]
+    try:
+        yield
+    finally:
+        torch.ones = original_ones  # type: ignore[assignment]
+
+
 def _rotate_precompile_sweep(items: Collection[Any], sweep: str) -> list[Any]:
     """Start this local rank at its own share of a precompile sweep.
 
@@ -7169,9 +7193,10 @@ class TPUModelRunner(GPUModelRunner):
             moe_skip_policy.bf16_policy_scope(self._bf16_moe_skip_policy),
         ):
             load_model = cast(Callable[..., torch.nn.Module], model_loader.load_model)
-            model = load_model(
-                vllm_config=self.vllm_config, model_config=self.model_config
-            )
+            with _dlc_host_model_constants():
+                model = load_model(
+                    vllm_config=self.vllm_config, model_config=self.model_config
+                )
         validate_online_fp8(model, self.vllm_config.quant_config)
         self.model = model
         if self.model_adapter is not None:
