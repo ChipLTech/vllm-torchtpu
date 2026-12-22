@@ -57,7 +57,13 @@ def _pad_slots(slots: torch.Tensor) -> torch.Tensor:
     padded_count = (count + 127) // 128 * 128
     indices = torch.arange(padded_count, device=slots.device, dtype=torch.int32)
     gathered = slots.index_select(0, indices.clamp_max(max(count - 1, 0)).long())
-    return torch.where(indices < count, gathered, torch.full_like(gathered, -1))
+    low = torch.where(indices < count, gathered, torch.full_like(gathered, -1))
+    # The SDK consumes packed int64 slots: one 128-word low half followed
+    # by its sign-extension half. A negative padding slot must be -1 in
+    # both halves, including rows beyond the actual token count.
+    low = low.reshape(-1, 128)
+    high = torch.where(low < 0, torch.full_like(low, -1), torch.zeros_like(low))
+    return torch.cat((low, high), dim=-1)
 
 
 @torch.library.custom_op(

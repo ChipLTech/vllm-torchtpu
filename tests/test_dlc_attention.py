@@ -4,12 +4,24 @@ import torch
 from torch.nn import functional as F
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
+from vllm_torchtpu.layers.adapter.custom_ops.dlc_kv_cache_op import _pad_slots
 from vllm_torchtpu.layers.adapter.dlc_attention import (
     DlcAttentionBackend,
     DlcAttentionBackendImpl,
     derive_dlc_slots,
     update_dlc_cache,
 )
+
+
+def test_dlc_slot_words_preserve_signed_padding() -> None:
+    slots = torch.arange(129, dtype=torch.int64)
+    slots[7] = -1
+    words = _pad_slots(slots)
+    assert words.shape == (2, 256)
+    torch.testing.assert_close(words[0, :128], slots[:128].int())
+    assert words[0, 128:].tolist() == [-1 if i == 7 else 0 for i in range(128)]
+    assert words[1, :128].tolist() == [128] + [-1] * 127
+    assert words[1, 128:].tolist() == [0] + [-1] * 127
 
 
 def test_dlc_cache_geometry() -> None:
