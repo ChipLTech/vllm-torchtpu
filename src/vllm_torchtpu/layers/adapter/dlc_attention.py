@@ -398,10 +398,11 @@ class DlcAttentionBackendImpl(AttentionImpl):
                 return output
             return result.reshape_as(query)
 
-        # The DLC runner captures one static 256-token bucket. Keep the loop
-        # schedule independent of the symbolic bucket length, while allowing
-        # the final query chunk to retain its dynamic tail size.
-        bucket_tokens = 256 if block_size == 256 else num_tokens
+        # Process the actual token bucket. Extending a short bucket to the
+        # 256-row page size creates empty SDPA calls, which become separate
+        # IREE graphs and can wait indefinitely at execution. Larger buckets
+        # remain bounded by the 32-token chunks below.
+        bucket_tokens = num_tokens
         token_ids = torch.arange(bucket_tokens, device=query.device, dtype=torch.int32)
         # Each group of query heads shares one KV head. Bound intermediate
         # sizes by processing one GQA group and at most 32 tokens at a time.
