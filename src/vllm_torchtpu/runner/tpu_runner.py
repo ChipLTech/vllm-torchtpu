@@ -4332,6 +4332,7 @@ class TPUModelRunner(GPUModelRunner):
                     num_reqs,
                     self.query_start_loc_np[: num_reqs + 1],
                     self.positions_np[:local_total_num_scheduled_tokens],
+                    req_offset=start_index,
                 )
 
         # Compact-mamba: per-request recurrent-slot ids for this chunk. Only
@@ -7266,7 +7267,7 @@ class TPUModelRunner(GPUModelRunner):
             self.vllm_config
         )
         if self._pp_is_last and not self.is_pooling_model:
-            if envs.TPU_GREEDY_TOP_TOKENS:
+            if envs.TPU_GREEDY_TOP_TOKENS or is_dlc_backend():
                 self._greedy_head_owner = greedy_top_tokens.resolve_head_owner(
                     self.model, self._dp_lockstep_enabled()
                 )
@@ -9185,6 +9186,11 @@ class TPUModelRunner(GPUModelRunner):
             return
         if not self._pp_is_last:
             # Only the last stage holds the lm_head and samples.
+            return
+        if is_dlc_backend() and self._greedy_head_owner is not None:
+            # DLC avoids gathering full-vocab [batch, vocab] logits in SMEM;
+            # precompile only the vocab-parallel greedy top-token path.
+            self._precompile_compute_top_tokens()
             return
         self._precompile_compute_selected_logits()
         if self.get_pcp_planner().uses_selected_logits_hidden_states:

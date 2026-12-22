@@ -11,9 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""DLC compact-ABI KV cache update for TorchTPU."""
+"""DLC compact-ABI KV cache and paged attention custom ops for TorchTPU."""
 
 from __future__ import annotations
+
+import math
 
 import torch
 
@@ -177,7 +179,9 @@ def write_dlc_kv_cache(
         or cache.shape[1] % 2
     ):
         raise ValueError("DLC compact KV cache requires BF16 head pairs")
-    if cache.shape[1] == 8:
+    if cache.shape[1] == 2:
+        reshape_and_cache_kv_(key, value, cache, slots)
+    elif cache.shape[1] == 8:
         # Keep the four opaque kernel calls explicit. A Python loop around
         # contiguous head groups is inlined by Dynamo and creates an IREE
         # operand-dominance failure in the compact ABI lowering.
@@ -196,3 +200,381 @@ def write_dlc_kv_cache(
     else:
         reshape_and_cache_kv_heads_(key, value, cache, slots)
     return cache
+
+
+def _pad_i32_metadata(values: torch.Tensor, fill: int = 0) -> torch.Tensor:
+    """Build 128-word SDK metadata blocks without IREE's partial-pad bug."""
+    values = values.reshape(-1).to(torch.int32)
+    count = values.shape[0]
+    if count % 128 == 0:
+        return values.clone()
+    padded_count = (count + 127) // 128 * 128
+    indices = torch.arange(padded_count, dtype=torch.int32, device=values.device)
+    gathered = values.index_select(0, indices.clamp_max(max(count - 1, 0)).long())
+    return torch.where(indices < count, gathered, torch.full_like(gathered, fill))
+
+
+def _decode_contract(
+    query: torch.Tensor,
+    cache: torch.Tensor,
+    table: torch.Tensor,
+    lengths: torch.Tensor,
+    scale: float,
+) -> None:
+    if query.dtype != torch.bfloat16 or query.ndim != 3 or query.shape[1:] != (16, 128):
+        raise ValueError(
+            "DLC paged_attention_decode expects BF16 query [seqs, 16, 128]"
+        )
+    if (
+        cache.dtype != torch.bfloat16
+        or cache.ndim != 4
+        or cache.shape[1:] != (2, 256, 256)
+    ):
+        raise ValueError(
+            "DLC paged_attention_decode expects BF16 cache [blocks, 2, 256, 256]"
+        )
+    if (
+        table.ndim != 2
+        or table.shape[0] != query.shape[0]
+        or table.dtype != torch.int32
+    ):
+        raise ValueError(
+            "DLC paged_attention_decode expects int32 table [seqs, pages]"
+        )
+    if lengths.shape != (query.shape[0],) or lengths.dtype != torch.int32:
+        raise ValueError("DLC paged_attention_decode expects int32 lengths [seqs]")
+    if not math.isfinite(scale) or scale <= 0:
+        raise ValueError("DLC paged_attention_decode scale must be finite and positive")
+
+
+@torch.library.custom_op(
+    "torchtpu::paged_attention_decode",
+    mutates_args=(),
+    device_types="cpu",
+)
+def paged_attention_decode(
+    query: torch.Tensor,
+    cache: torch.Tensor,
+    table: torch.Tensor,
+    lengths: torch.Tensor,
+    scale: float,
+) -> torch.Tensor:
+    _decode_contract(query, cache, table, lengths, scale)
+    outputs = []
+    for seq_id, length in enumerate(lengths.tolist()):
+        if length <= 0:
+            outputs.append(torch.zeros_like(query[seq_id]))
+            continue
+        blocks = table[seq_id, : (length + 255) // 256].long()
+        gathered = cache[blocks].permute(1, 0, 2, 3).reshape(2, -1, 256)[:, :length]
+        k, v = gathered.split(128, dim=-1)
+        k = k.repeat_interleave(8, 0).float()
+        v = v.repeat_interleave(8, 0).float()
+        scores = (query[seq_id, :, None].float() @ k.transpose(-1, -2)) * scale
+        outputs.append((scores.softmax(-1) @ v).squeeze(1).bfloat16())
+    return torch.stack(outputs)
+
+
+@paged_attention_decode.register_fake
+def _decode_fake(query, cache, table, lengths, scale):
+    _decode_contract(query, cache, table, lengths, scale)
+    return torch.empty_like(query)
+
+
+@paged_attention_decode.register_kernel("privateuseone")
+def _decode_device(query, cache, table, lengths, scale):
+    _decode_contract(query, cache, table, lengths, scale)
+    from torch_tpu._internal.compile.dlc.compact_abi import (
+        CompactKernelCall,
+        PaddedTensorSpec,
+        ScalarSpec,
+        call_compact_kernel,
+    )
+
+    inputs = (
+        query,
+        cache,
+        _pad_i32_metadata(table),
+        _pad_i32_metadata(lengths),
+    )
+    specs = tuple(PaddedTensorSpec(tuple(x.shape), x.dtype) for x in inputs)
+    scalars = (
+        ScalarSpec(2, torch.int32, 1),
+        ScalarSpec(scale, torch.float32, 1),
+        ScalarSpec(256, torch.int32, 1),
+        ScalarSpec(table.shape[1] * 256, torch.int32, 1),
+    )
+    call = CompactKernelCall(
+        "custom_precompiled_custom_paged_attention_kv_16_2_flash_bf16",
+        specs,
+        (specs[0],),
+        scalars,
+    )
+    return call_compact_kernel(call, inputs, donate_argnums=(3,))[0]
+
+
+def _prefill_contract(
+    query: torch.Tensor,
+    cache: torch.Tensor,
+    starts: torch.Tensor,
+    table: torch.Tensor,
+    lengths: torch.Tensor,
+    scale: float,
+    max_query_len: int,
+    causal: bool,
+) -> None:
+    if query.dtype != torch.bfloat16 or query.ndim != 3 or query.shape[1:] != (16, 128):
+        raise ValueError(
+            "DLC paged_attention_prefill expects BF16 query [tokens, 16, 128]"
+        )
+    if (
+        cache.dtype != torch.bfloat16
+        or cache.ndim != 4
+        or cache.shape[1:] != (2, 256, 256)
+    ):
+        raise ValueError(
+            "DLC paged_attention_prefill expects BF16 cache [blocks, 2, 256, 256]"
+        )
+    if lengths.ndim != 1 or table.ndim != 2 or table.shape[0] != lengths.shape[0]:
+        raise ValueError(
+            "DLC paged_attention_prefill expects matching table and lengths"
+        )
+    if starts.shape != (lengths.shape[0] + 1,):
+        raise ValueError("DLC paged_attention_prefill expects starts [reqs + 1]")
+    if any(x.dtype != torch.int32 for x in (starts, table, lengths)):
+        raise ValueError("DLC paged_attention_prefill expects int32 metadata")
+    if max_query_len <= 0 or not math.isfinite(scale) or scale <= 0:
+        raise ValueError("DLC paged_attention_prefill invalid max_query_len or scale")
+    del causal
+
+
+@torch.library.custom_op(
+    "torchtpu::paged_attention_prefill",
+    mutates_args=(),
+    device_types="cpu",
+)
+def paged_attention_prefill(
+    query: torch.Tensor,
+    cache: torch.Tensor,
+    starts: torch.Tensor,
+    table: torch.Tensor,
+    lengths: torch.Tensor,
+    scale: float,
+    max_query_len: int,
+    causal: bool,
+) -> torch.Tensor:
+    _prefill_contract(
+        query, cache, starts, table, lengths, scale, max_query_len, causal
+    )
+    output = torch.zeros_like(query)
+    offsets = starts.tolist()
+    for b, length in enumerate(lengths.tolist()):
+        begin, end = offsets[b], offsets[b + 1]
+        count = end - begin
+        if count <= 0 or length <= 0:
+            continue
+        pages = table[b, : (length + 255) // 256].long()
+        kv = cache[pages].permute(1, 0, 2, 3).reshape(2, -1, 256)[:, :length]
+        k, v = kv.chunk(2, dim=-1)
+        k = k.repeat_interleave(8, 0).float()
+        v = v.repeat_interleave(8, 0).float()
+        q = query[begin:end].transpose(0, 1).float()
+        scores = (q @ k.transpose(-1, -2)) * scale
+        if causal:
+            mask = torch.arange(length)[None, :] <= (
+                torch.arange(count)[:, None] + length - count
+            )
+            scores = scores.masked_fill(~mask, float("-inf"))
+        output[begin:end] = (scores.softmax(-1) @ v).transpose(0, 1).bfloat16()
+    return output
+
+
+@paged_attention_prefill.register_fake
+def _prefill_fake(query, cache, starts, table, lengths, scale, max_query_len, causal):
+    _prefill_contract(
+        query, cache, starts, table, lengths, scale, max_query_len, causal
+    )
+    return torch.empty_like(query)
+
+
+@paged_attention_prefill.register_kernel("privateuseone")
+def _prefill_device(query, cache, starts, table, lengths, scale, max_query_len, causal):
+    _prefill_contract(
+        query, cache, starts, table, lengths, scale, max_query_len, causal
+    )
+    from torch_tpu._internal.compile.dlc.compact_abi import (
+        CompactKernelCall,
+        PaddedTensorSpec,
+        ScalarSpec,
+        call_compact_kernel,
+    )
+
+    offset_indices = torch.arange(
+        (starts.numel() + 127) // 128 * 128, device=starts.device
+    ).clamp_max(starts.numel() - 1)
+    padded_starts = starts.index_select(0, offset_indices)
+    table_indices = torch.arange(
+        (table.shape[1] + 127) // 128 * 128, device=table.device
+    ).clamp_max(table.shape[1] - 1)
+    padded_table = table.index_select(1, table_indices)
+    if table.shape[0] == 1:
+        padded_table = _pad_i32_metadata(table)
+    inputs = (
+        query,
+        cache,
+        padded_starts,
+        _pad_i32_metadata(lengths),
+        _pad_i32_metadata(lengths),
+        padded_table,
+        _pad_i32_metadata(starts),
+    )
+    specs = tuple(PaddedTensorSpec(tuple(x.shape), x.dtype) for x in inputs)
+    scalars = tuple(
+        ScalarSpec(v, dtype, 1)
+        for v, dtype in (
+            (max_query_len, torch.int32),
+            (table.shape[1] * 256, torch.int32),
+            (scale, torch.float32),
+            (int(causal), torch.int32),
+            (1, torch.int32),
+            (0, torch.int32),
+            (0, torch.int32),
+            (1, torch.int32),
+        )
+    )
+    call = CompactKernelCall(
+        "custom_precompiled_custom_flash_attention_varlen_kv_bf16",
+        specs,
+        (specs[0], PaddedTensorSpec((128,), torch.float32)),
+        scalars,
+        tensor_order=(0, 1, 2, 7, 8, 3, 4, 5, 6),
+    )
+    return call_compact_kernel(call, inputs)[0]
+
+
+def pack_bf16_cache(cache: torch.Tensor) -> torch.Tensor:
+    """Pack 256-lane BF16 rows into 128 int32 words (low half, high half)."""
+    bits = cache.float().view(torch.int32)
+    low, high = bits.chunk(2, dim=-1)
+    return (low >> 16 & 65535) | (high & -65536)
+
+
+def unpack_bf16_cache(cache: torch.Tensor) -> torch.Tensor:
+    """Unpack 128 int32 words back into 256-lane BF16 rows."""
+    if cache.dtype != torch.int32:
+        return cache
+    low = (cache << 16).view(torch.float32)
+    high = (cache & -65536).view(torch.float32)
+    return torch.cat((low, high), dim=-1).bfloat16()
+
+
+def _qk_norm_rope_contract(
+    positions: torch.Tensor,
+    qkv: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    eps: float,
+) -> None:
+    if (
+        qkv.dtype != torch.bfloat16
+        or q_weight.dtype != torch.bfloat16
+        or k_weight.dtype != torch.bfloat16
+    ):
+        raise ValueError("DLC qk_norm_rope requires BF16 qkv and Q/K norm weights")
+    if cos_sin_cache.dtype not in (torch.bfloat16, torch.int32):
+        raise ValueError("DLC qk_norm_rope cos_sin_cache must be BF16 or packed int32")
+    if qkv.ndim != 2 or qkv.shape[1] != 2560:
+        raise ValueError("DLC qk_norm_rope expects QKV [tokens, 2560] (16q/2kv/128d)")
+    if positions.shape != (qkv.shape[0],) or positions.dtype not in (
+        torch.int32,
+        torch.int64,
+    ):
+        raise ValueError("DLC qk_norm_rope expects 1D integer positions")
+    if cos_sin_cache.ndim != 2 or cos_sin_cache.shape[1] != 128:
+        raise ValueError("DLC qk_norm_rope expects cos_sin_cache [positions, 128]")
+    if q_weight.shape != (128,) or k_weight.shape != (128,):
+        raise ValueError("DLC qk_norm_rope expects Q/K norm weights [128]")
+    if not math.isfinite(eps) or eps <= 0:
+        raise ValueError("DLC qk_norm_rope eps must be finite and positive")
+
+
+@torch.library.custom_op(
+    "torchtpu::qk_norm_rope",
+    mutates_args=(),
+    device_types="cpu",
+)
+def qk_norm_rope(
+    positions: torch.Tensor,
+    qkv: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fused QK-RMSNorm + NeoX RoPE for 16q/2kv/128d BF16 QKV."""
+    _qk_norm_rope_contract(positions, qkv, cos_sin_cache, q_weight, k_weight, eps)
+    q, k, v = qkv.split((2048, 256, 256), dim=-1)
+    coeff = cos_sin_cache[positions.long()]
+    if coeff.dtype == torch.int32:
+        coeff = unpack_bf16_cache(coeff)[..., :128]
+    c, s = coeff.float().chunk(2, dim=-1)
+
+    def _apply(x: torch.Tensor, weight: torch.Tensor, heads: int) -> torch.Tensor:
+        x_f = x.reshape(-1, heads, 128).float()
+        x_f = x_f * torch.rsqrt(x_f.square().mean(-1, keepdim=True) + eps)
+        x_f = x_f * weight.float()
+        a, b = x_f.chunk(2, dim=-1)
+        return torch.cat(
+            (a * c[:, None] - b * s[:, None], b * c[:, None] + a * s[:, None]),
+            dim=-1,
+        ).bfloat16()
+
+    return (
+        _apply(q, q_weight, 16),
+        _apply(k, k_weight, 2),
+        v.reshape(-1, 2, 128).clone(),
+    )
+
+
+@qk_norm_rope.register_fake
+def _qk_norm_rope_fake(positions, qkv, cos_sin_cache, q_weight, k_weight, eps):
+    _qk_norm_rope_contract(positions, qkv, cos_sin_cache, q_weight, k_weight, eps)
+    return (
+        qkv.new_empty((qkv.shape[0], 16, 128)),
+        qkv.new_empty((qkv.shape[0], 2, 128)),
+        qkv.new_empty((qkv.shape[0], 2, 128)),
+    )
+
+
+@qk_norm_rope.register_kernel("privateuseone")
+def _qk_norm_rope_device(positions, qkv, cos_sin_cache, q_weight, k_weight, eps):
+    _qk_norm_rope_contract(positions, qkv, cos_sin_cache, q_weight, k_weight, eps)
+    from torch_tpu._internal.compile.dlc.compact_abi import (
+        CompactKernelCall,
+        PaddedTensorSpec,
+        ScalarSpec,
+        call_compact_kernel,
+    )
+
+    inputs = (_pad_i32_metadata(positions), qkv, cos_sin_cache, q_weight, k_weight)
+    specs = tuple(
+        PaddedTensorSpec(tuple(x.shape), torch.bfloat16, packed=True)
+        if i == 2 and x.dtype == torch.int32
+        else PaddedTensorSpec(tuple(x.shape), x.dtype)
+        for i, x in enumerate(inputs)
+    )
+    outputs = tuple(
+        PaddedTensorSpec((qkv.shape[0], h, 128), torch.bfloat16) for h in (16, 2, 2)
+    )
+    scalars = tuple(ScalarSpec(v, torch.int32, 1) for v in (128, 16, 2, 1)) + (
+        ScalarSpec(eps, torch.float32, 1),
+    )
+    call = CompactKernelCall(
+        "custom_precompiled_custom_fused_rms_norm_qkv_rotary_emb_bf16",
+        specs,
+        outputs,
+        scalars,
+    )
+    out = call_compact_kernel(call, inputs)
+    return out[0], out[1], out[2]

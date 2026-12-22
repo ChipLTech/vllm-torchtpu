@@ -769,7 +769,7 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
             seq_lens=ctx.seq_lens,
             query_start_loc=ctx.query_start_loc,
             slot_mapping=(
-                block_table_obj.slot_mapping.gpu[: input_positions.shape[0]]
+                block_table_obj.slot_mapping.gpu
                 if hasattr(block_table_obj, "slot_mapping")
                 else None
             ),

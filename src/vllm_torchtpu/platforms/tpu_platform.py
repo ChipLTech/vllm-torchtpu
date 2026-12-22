@@ -989,6 +989,32 @@ class TpuPlatform(Platform):
         os.environ.setdefault("TORCH_TPU_XPROF_SESSION_ID", str(time.time_ns()))
 
         if is_dlc_backend():
+            from vllm_torchtpu.tpu_vfio import dlc_host_visible_device_ids
+
+            visible_ids = dlc_host_visible_device_ids()
+            os.environ.setdefault(
+                "VLLM_DLC_HOST_VISIBLE_DEVICES",
+                ",".join(str(dev_id) for dev_id in visible_ids),
+            )
+            if world_size == 1:
+                os.environ.pop("WORLD_SIZE", None)
+                return
+            if len(visible_ids) < world_size:
+                raise ValueError(
+                    f"DLC world_size={world_size} exceeds visible devices "
+                    f"{visible_ids!r}; set DLC_VISIBLE_DEVICES accordingly."
+                )
+            os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
+            if "MASTER_PORT" not in os.environ:
+                os.environ["MASTER_PORT"] = str(portpicker.pick_unused_port())
+            comm_store = os.environ.get("DLC_COMM_STORE", "")
+            if not comm_store or not os.path.isdir(comm_store):
+                import tempfile
+
+                os.environ["DLC_COMM_STORE"] = tempfile.mkdtemp(
+                    prefix="vllm-dlc-comm-"
+                )
+            os.environ["DLC_COMM_NUM_NODES"] = str(world_size)
             return
         if world_size == 1:
             os.environ.pop("WORLD_SIZE", None)
@@ -1384,11 +1410,11 @@ class TpuPlatform(Platform):
         # model hooks run before this, in VllmConfig.try_verify_and_update_config.
         if compilation_config.splitting_ops is None:
             compilation_config.splitting_ops = []
-        if is_dlc_backend():
-            # Qwen3-0.6B uses four explicit 2-head compact calls, while
-            # models whose KV-head count is already handled by one call use
-            # the grouped operator. Both mutate the persistent cache and must
-            # be visible as graph boundaries before read-only Attention.
+        if is_dlc_backend() and os.environ.get("VLLM_TPU_DLC_SPLIT_KV", "0") == "1":
+            # 2-head compact KV + paged attention ops compile cleanly inside a
+            # unified fullgraph (splitting_ops=[]). Opt in to per-layer KV
+            # splitting via VLLM_TPU_DLC_SPLIT_KV=1 when debugging or using
+            # multi-pair 8-head wrappers.
             for op_name in (
                 "torchtpu::reshape_and_cache_kv_",
                 "torchtpu::reshape_and_cache_kv_heads_",

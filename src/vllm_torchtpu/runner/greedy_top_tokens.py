@@ -161,12 +161,143 @@ def resolve_head_owner(model: torch.nn.Module, dp_lockstep: bool) -> torch.nn.Mo
             "tensor-parallel LM head is not supported; unset "
             "TPU_GREEDY_TOP_TOKENS or use tensor parallelism alone."
         )
+    from vllm_torchtpu.tpu_vfio import is_dlc_backend
+
+    if is_dlc_backend():
+        _prepare_dlc_head_buffers(owner)
     return owner
 
 
+def _prepare_dlc_head_buffers(owner: torch.nn.Module) -> None:
+    """Prepare 256-aligned LM head weight & host-uploaded vocab ID buffers for DLC.
+
+    DLC's packed BF16 layout interleaves columns on non-256-multiple widths when
+    casting BF16->FP32. Padding the local LM head shard once to a multiple of
+    256 and pre-uploading int32 global token IDs + float32 valid mask makes
+    local amax/amin exact while staying within the 262114-word SMEM budget.
+    """
+    import torch.nn.functional as F
+
+    processor = cast("LogitsProcessor", owner.logits_processor)
+    head = cast("VocabParallelEmbedding", owner.lm_head)
+    weight = getattr(head, "weight", None)
+    if weight is None or weight.ndim != 2:
+        return
+    shard_len = int(weight.shape[0])
+    padded_len = (shard_len + 255) // 256 * 256
+    shard = head.shard_indices
+    vocab_start = int(shard.org_vocab_start_index)
+    vocab_size = int(processor.org_vocab_size)
+    valid_cols = min(shard_len, max(0, vocab_size - vocab_start))
+    if shard.num_org_vocab_padding > 0:
+        valid_cols = min(valid_cols, shard_len - int(shard.num_org_vocab_padding))
+
+    dev = weight.device
+    if padded_len != shard_len:
+        w_cpu = weight.detach().cpu()
+        w_pad = F.pad(w_cpu, (0, 0, 0, padded_len - shard_len)).contiguous()
+        head._dlc_padded_weight = w_pad.to(dev)
+        bias = getattr(head, "bias", None)
+        if bias is not None:
+            b_pad = F.pad(bias.detach().cpu(), (0, padded_len - shard_len)).contiguous()
+            head._dlc_padded_bias = b_pad.to(dev)
+        else:
+            head._dlc_padded_bias = None
+    else:
+        head._dlc_padded_weight = None
+        head._dlc_padded_bias = None
+
+    vocab_ids = torch.arange(
+        vocab_start, vocab_start + padded_len, dtype=torch.int32
+    ).to(dev)
+    mask_bias = torch.where(
+        torch.arange(padded_len, dtype=torch.int32) < valid_cols,
+        torch.zeros(padded_len, dtype=torch.float32),
+        torch.full((padded_len,), float("-inf"), dtype=torch.float32),
+    ).to(dev)
+    head._dlc_vocab_ids = vocab_ids
+    head._dlc_mask_bias = mask_bias
+    head._dlc_padded_len = padded_len
+    head._dlc_valid_cols = valid_cols
+
+
+def _dlc_top_tokens(
+    processor: LogitsProcessor,
+    head: VocabParallelEmbedding,
+    hidden_states: torch.Tensor,
+    bias: torch.Tensor | None,
+) -> torch.Tensor:
+    """DLC-safe vocab-parallel argmax using 256-aligned LM head + float32 amax."""
+    import torch.distributed._functional_collectives as fc
+    import torch.nn.functional as F
+    from vllm.distributed import get_tp_group
+
+    padded_weight = getattr(head, "_dlc_padded_weight", None)
+    if padded_weight is not None:
+        padded_bias = getattr(head, "_dlc_padded_bias", None)
+        logits = F.linear(hidden_states, padded_weight, padded_bias)
+    else:
+        logits = processor._apply_head(head, hidden_states, bias)
+    if processor.soft_cap is not None:
+        logits = torch.tanh(logits / processor.soft_cap) * processor.soft_cap
+    if processor.scale != 1.0:
+        logits = logits * processor.scale
+
+    vocab_size = int(processor.org_vocab_size)
+    vocab_ids = getattr(head, "_dlc_vocab_ids", None)
+    mask_bias = getattr(head, "_dlc_mask_bias", None)
+    if vocab_ids is None or mask_bias is None:
+        shard_len = logits.shape[-1]
+        vocab_start = int(head.shard_indices.org_vocab_start_index)
+        vocab_ids = torch.arange(
+            vocab_start,
+            vocab_start + shard_len,
+            device=logits.device,
+            dtype=torch.int32,
+        )
+        mask_bias = None
+
+    score_chunks = []
+    local_chunks = []
+    num_rows = logits.shape[0]
+    for r0 in range(num_rows):
+        chunk_f32 = logits[r0 : r0 + 1].float()
+        if mask_bias is not None:
+            chunk_f32 = chunk_f32 + mask_bias[None, :]
+        chunk_scores = chunk_f32.amax(dim=-1, keepdim=True)
+        chunk_local = torch.where(
+            chunk_f32 == chunk_scores,
+            vocab_ids[None, :],
+            vocab_size,
+        ).amin(dim=-1)
+        score_chunks.append(chunk_scores.squeeze(-1))
+        local_chunks.append(chunk_local)
+    scores = torch.cat(score_chunks, dim=0)
+    local = torch.cat(local_chunks, dim=0)
+
+    if head.tp_size == 1:
+        return local.to(torch.int32).view(-1, 1)
+
+    batch = scores.shape[0]
+    pad = (128 - (batch % 128)) % 128
+    scores_p = F.pad(scores.reshape(-1), (0, pad), value=float("-inf"))
+    local_p = F.pad(local.reshape(-1), (0, pad), value=vocab_size)
+    tp_group = get_tp_group().device_group
+    best = fc.all_reduce(scores_p, "max", tp_group)
+    winners = -torch.where(
+        scores_p == best,
+        local_p,
+        torch.full_like(local_p, vocab_size),
+    ).float()
+    result = -fc.all_reduce(winners, "max", tp_group)[:batch]
+    return result.to(torch.int32).view(-1, 1)
+
+
 def top_tokens(owner: torch.nn.Module, hidden_states: torch.Tensor) -> torch.Tensor:
-    """The greedy token of each row, ``[rows, 1]`` int64 like
+    """The greedy token of each row, ``[rows, 1]`` int64 (or int32 on DLC) like
     ``torch.argmax(logits, dim=-1, keepdim=True)``."""
+    from vllm_torchtpu.tpu_vfio import is_dlc_backend
+
     processor = cast(
         "LogitsProcessor | LogitsProcessorWithLoRA", owner.logits_processor
     )
@@ -177,6 +308,8 @@ def top_tokens(owner: torch.nn.Module, hidden_states: torch.Tensor) -> torch.Ten
         # base layer and drop the lm_head LoRA delta. Take the argmax of the
         # wrapper's logits, which include the delta.
         return torch.argmax(processor(head, hidden_states, bias), dim=-1, keepdim=True)
+    if is_dlc_backend():
+        return _dlc_top_tokens(processor, head, hidden_states, bias)
     tokens = processor.get_top_tokens(head, hidden_states, bias)
     return tokens.to(torch.int64).view(-1, 1)
 

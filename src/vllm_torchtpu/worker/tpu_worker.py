@@ -64,6 +64,7 @@ from vllm_torchtpu.layers.adapter.attention import TPU_STR_DTYPE_TO_TORCH_DTYPE
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner.tpu_pooling import compute_pooling_kv_cache_cap_bytes
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+from vllm_torchtpu.tpu_vfio import is_dlc_backend
 from vllm_torchtpu.worker import cpu_pinning
 from vllm_torchtpu.worker.runai_repull import ensure_runai_aux_files
 from vllm_torchtpu.worker.tpu_rank_binding import get_tpu_worker_binding
@@ -595,10 +596,18 @@ class TPUWorker(WorkerBase):
                 if layout is not None:
                     init_rank = binding.init_rank
                     init_world = dist_world_size = binding.init_world_size
-                _configure_tpu_process_env(
-                    init_rank, tpu_local_rank_env, init_world, tpu_local_world
-                )
-                tpu_device_local_world = tpu_local_world
+                if is_dlc_backend():
+                    # Each DLC worker process owns a single visible physical card
+                    # (local device index 0) while retaining global RANK/WORLD_SIZE
+                    # and DLC_COMM_NODE_ID for PJRT/DLCCL rendezvous.
+                    local_rank_for_init = 0
+                    _configure_tpu_process_env(init_rank, 0, init_world, 1)
+                    tpu_device_local_world = 1
+                else:
+                    _configure_tpu_process_env(
+                        init_rank, tpu_local_rank_env, init_world, tpu_local_world
+                    )
+                    tpu_device_local_world = tpu_local_world
             if envs.TPU_LOCAL_RANK_OFFSET:
                 logger.info(
                     "TPU local-rank offset binding | rank=%d local_rank=%d "
@@ -621,6 +630,12 @@ class TPUWorker(WorkerBase):
 
         tpu_platform = cast(TpuPlatform, current_platform)
         dist_backend = tpu_platform.get_worker_distributed_backend(dist_world_size)
+        if is_dlc_backend() and dist_backend == "tpu_dist":
+            from torch_tpu._internal.distributed.torchcomm_tpu import (
+                register_torchcomms_tpu,
+            )
+
+            register_torchcomms_tpu()
 
         # The PCP group keeps its natural rank order. Reordering it used to be
         # how the ring was chosen, on the understanding that the ring followed

@@ -135,8 +135,11 @@ class AsyncTPUCopyState:
         logprobs: list[LogprobsChunk] | None = None,
         logprobs_max_cols: int | None = None,
     ) -> "AsyncTPUCopyState":
+        from vllm_torchtpu.tpu_vfio import is_dlc_backend
+
         assert len(chunks_tpu) == len(chunk_real_lens) and len(chunks_tpu) > 0
-        chunks_cpu = [t.to("cpu", non_blocking=True) for t in chunks_tpu]
+        non_blocking_d2h = not is_dlc_backend()
+        chunks_cpu = [t.to("cpu", non_blocking=non_blocking_d2h) for t in chunks_tpu]
         logprobs_tpu = None
         if logprobs:
             # get_output takes request i's logprobs rows from the chunk that

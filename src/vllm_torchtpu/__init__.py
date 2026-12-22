@@ -782,6 +782,45 @@ def _patch_multiproc_worker_global_rank_env() -> None:
                 layout=pipeline_slices(vllm_config),
             )
             env = binding.as_env()
+            from vllm_torchtpu.tpu_vfio import (
+                dlc_host_visible_device_ids,
+                is_dlc_backend,
+            )
+
+            if is_dlc_backend():
+                visible_ids = dlc_host_visible_device_ids()
+                if binding.local_rank >= len(visible_ids):
+                    raise ValueError(
+                        f"DLC local_rank={binding.local_rank} out of range for "
+                        f"visible devices {visible_ids!r}"
+                    )
+                phys_dev = visible_ids[binding.local_rank]
+                host_visible = ",".join(str(dev_id) for dev_id in visible_ids)
+                _os.environ.setdefault("VLLM_DLC_HOST_VISIBLE_DEVICES", host_visible)
+                env["VLLM_DLC_HOST_VISIBLE_DEVICES"] = host_visible
+                env["DLC_VISIBLE_DEVICES"] = str(phys_dev)
+                # Each spawned DLC worker opens exactly one physical device as index 0.
+                env["LOCAL_RANK"] = "0"
+                env["LOCAL_WORLD_SIZE"] = "1"
+                if binding.world_size > 1:
+                    comm_store = _os.environ.get("DLC_COMM_STORE", "")
+                    if not comm_store or not _os.path.isdir(comm_store):
+                        import tempfile
+
+                        comm_store = tempfile.mkdtemp(prefix="vllm-dlc-comm-")
+                        _os.environ["DLC_COMM_STORE"] = comm_store
+                    env["DLC_COMM_STORE"] = comm_store
+                    env["DLC_COMM_NODE_ID"] = str(binding.rank)
+                    env["DLC_COMM_NUM_NODES"] = str(binding.world_size)
+                logger.info(
+                    "Applied DLC patch: worker spawn rank=%d local_rank=%d -> "
+                    "physical card %d (host=%s, comm_store=%s)",
+                    binding.rank,
+                    binding.local_rank,
+                    phys_dev,
+                    host_visible,
+                    env.get("DLC_COMM_STORE", ""),
+                )
             # VLLM_TPU_DEVICE_ORDER lists a physical device per local rank,
             # so consecutive ranks (a two-device pipeline stage) can sit on
             # different chips; TorchTPU reads TPU_VISIBLE_DEVICES at import,
@@ -2086,47 +2125,48 @@ def _patch_vllm_vocab_parallel_embedding() -> None:
         if dp_vocab_group is not None:
             setattr(self, dp_vocab_parallel.DP_VOCAB_ATTR, True)
         if not hasattr(self, "org_vocab_start_index"):
+            from vllm_torchtpu.tpu_vfio import is_dlc_backend
+
+            idx_dtype = torch.int32 if is_dlc_backend() else torch.int64
             self.register_buffer(
                 "org_vocab_start_index",
-                torch.tensor(
-                    self.shard_indices.org_vocab_start_index, dtype=torch.int64
-                ),
+                torch.tensor(self.shard_indices.org_vocab_start_index, dtype=idx_dtype),
                 persistent=False,
             )
             self.register_buffer(
                 "org_vocab_end_index",
-                torch.tensor(self.shard_indices.org_vocab_end_index, dtype=torch.int64),
+                torch.tensor(self.shard_indices.org_vocab_end_index, dtype=idx_dtype),
                 persistent=False,
             )
             self.register_buffer(
                 "num_org_vocab_padding",
-                torch.tensor(
-                    self.shard_indices.num_org_vocab_padding, dtype=torch.int64
-                ),
+                torch.tensor(self.shard_indices.num_org_vocab_padding, dtype=idx_dtype),
                 persistent=False,
             )
             self.register_buffer(
                 "added_vocab_start_index",
                 torch.tensor(
-                    self.shard_indices.added_vocab_start_index, dtype=torch.int64
+                    self.shard_indices.added_vocab_start_index, dtype=idx_dtype
                 ),
                 persistent=False,
             )
             self.register_buffer(
                 "added_vocab_end_index",
-                torch.tensor(
-                    self.shard_indices.added_vocab_end_index, dtype=torch.int64
-                ),
+                torch.tensor(self.shard_indices.added_vocab_end_index, dtype=idx_dtype),
                 persistent=False,
             )
 
     def patched_forward(self, input_):
         if getattr(self, dp_vocab_parallel.DP_VOCAB_ATTR, False):
             return dp_vocab_parallel.embedding_forward(self, input_)
+        from vllm_torchtpu.tpu_vfio import is_dlc_backend
+
+        dlc = is_dlc_backend()
         input_mask = None
         if self.tp_size > 1:
+            mask_input = input_.to(torch.int32) if dlc else input_
             masked_input, input_mask = vpe.get_masked_input_and_mask(
-                input_,
+                mask_input,
                 getattr(
                     self,
                     "org_vocab_start_index",
@@ -2153,10 +2193,16 @@ def _patch_vllm_vocab_parallel_embedding() -> None:
             )
         else:
             masked_input = input_
-        output_parallel = self.quant_method.embedding(self, masked_input.long())
+        output_parallel = self.quant_method.embedding(
+            self, masked_input.to(torch.int32) if dlc else masked_input.long()
+        )
         if self.tp_size > 1:
             assert input_mask is not None
-            output_parallel.masked_fill_(input_mask.unsqueeze(-1), 0)
+            if dlc:
+                keep_mask = (~input_mask).unsqueeze(-1).to(output_parallel.dtype)
+                output_parallel = output_parallel * keep_mask
+            else:
+                output_parallel.masked_fill_(input_mask.unsqueeze(-1), 0)
             from vllm.distributed import tensor_model_parallel_all_reduce
 
             return tensor_model_parallel_all_reduce(output_parallel)

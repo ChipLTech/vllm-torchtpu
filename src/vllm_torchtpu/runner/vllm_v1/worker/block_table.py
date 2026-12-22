@@ -66,12 +66,12 @@ class _DlcHostInitializedBuffer:
         cpu, gpu = self.cpu, self.gpu
         if n is not None:
             cpu, gpu = cpu[:n], gpu[:n]
-        return gpu.copy_(cpu, non_blocking=True)
+        return gpu.copy_(cpu, non_blocking=False)
 
     def copy_to_cpu(self, n: int | None = None) -> torch.Tensor:
         if n is None:
-            return self.cpu.copy_(self.gpu, non_blocking=True)
-        return self.cpu[:n].copy_(self.gpu[:n], non_blocking=True)
+            return self.cpu.copy_(self.gpu, non_blocking=False)
+        return self.cpu[:n].copy_(self.gpu[:n], non_blocking=False)
 
 
 def get_block_table_width(
@@ -231,6 +231,7 @@ class BlockTable:
         num_reqs: int,
         query_start_loc: np.ndarray,
         positions: np.ndarray,
+        req_offset: int = 0,
     ) -> None:
         """Build the token-to-slot map without the CUDA Triton launcher.
 
@@ -259,7 +260,7 @@ class BlockTable:
         request_indices = np.searchsorted(
             starts[1:], token_indices, side="right"
         ).astype(np.int64, copy=False)
-        request_indices = np.minimum(request_indices, num_reqs - 1)
+        request_indices = np.minimum(request_indices, num_reqs - 1) + req_offset
         page_indices = token_positions[:total_tokens] // self.block_size
         row_indices = token_positions[:total_tokens] % self.block_size
         page_indices = np.minimum(page_indices, self.max_num_blocks_per_req - 1)
@@ -388,6 +389,18 @@ class MultiGroupBlockTable:
     ) -> None:
         for block_table in self.block_tables:
             block_table.compute_slot_mapping(num_reqs, query_start_loc, positions)
+
+    def compute_slot_mapping_cpu(
+        self,
+        num_reqs: int,
+        query_start_loc: np.ndarray,
+        positions: np.ndarray,
+        req_offset: int = 0,
+    ) -> None:
+        for block_table in self.block_tables:
+            block_table.compute_slot_mapping_cpu(
+                num_reqs, query_start_loc, positions, req_offset=req_offset
+            )
 
     def commit_block_table(self, num_reqs: int) -> None:
         for block_table in self.block_tables:

@@ -34,11 +34,21 @@ def is_dlc_backend() -> bool:
 
 
 def dlc_visible_device_ids() -> tuple[int, ...]:
-    """Physical DLC device IDs selected for this engine."""
+    """Physical DLC device IDs selected for this process."""
     visible = os.environ.get("DLC_VISIBLE_DEVICES", "")
     if not visible:
         raise ValueError("Set DLC_VISIBLE_DEVICES to the devices assigned to vLLM")
-    return tuple(int(device.strip()) for device in visible.split(","))
+    return tuple(int(device.strip()) for device in visible.split(",") if device.strip())
+
+
+def dlc_host_visible_device_ids() -> tuple[int, ...]:
+    """Host-wide physical DLC device IDs assigned to this vLLM engine."""
+    visible = os.environ.get("VLLM_DLC_HOST_VISIBLE_DEVICES") or os.environ.get(
+        "DLC_VISIBLE_DEVICES", ""
+    )
+    if not visible:
+        raise ValueError("Set DLC_VISIBLE_DEVICES to the devices assigned to vLLM")
+    return tuple(int(device.strip()) for device in visible.split(",") if device.strip())
 
 
 TPU_PCI_VENDOR_ID = "0x1ae0"

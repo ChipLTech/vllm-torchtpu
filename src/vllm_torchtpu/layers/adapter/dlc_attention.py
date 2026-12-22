@@ -323,6 +323,37 @@ class DlcAttentionBackendImpl(AttentionImpl):
         table = block_tables.reshape(query_start_loc.shape[0] - 1, -1).to(torch.int32)
         starts = query_start_loc.reshape(-1).to(torch.int32)
         lengths = seq_lens.reshape(-1).to(torch.int32)
+        use_compact_attn = (
+            use_compact_kv
+            and self.num_heads == 16
+            and self.num_kv_heads == 2
+            and self.head_size == 128
+            and query_3d.dtype == torch.bfloat16
+            and cache.dtype == torch.bfloat16
+            and self.sliding_window is None
+            and self.logits_soft_cap is None
+        )
+        if use_compact_attn:
+            from vllm_torchtpu.layers.adapter.custom_ops.dlc_kv_cache_op import (
+                paged_attention_prefill,
+            )
+
+            max_q = int(table.shape[1] * block_size)
+            result = paged_attention_prefill(
+                query_3d,
+                cache,
+                starts,
+                table,
+                lengths,
+                self.scale,
+                max_q,
+                bool(self.use_causal_mask),
+            )
+            if output is not None:
+                output.copy_(result.reshape_as(output))
+                return output
+            return result.reshape_as(query)
+
         num_reqs = table.shape[0]
         num_tokens = query_3d.shape[0]
         cache_capacity = table.shape[1] * block_size
