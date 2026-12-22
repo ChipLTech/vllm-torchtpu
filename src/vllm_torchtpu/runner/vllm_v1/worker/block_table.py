@@ -51,8 +51,11 @@ class _DlcHostInitializedBuffer:
         device: torch.device,
         pin_memory: bool,
         with_numpy: bool = True,
+        fill_value: int = 0,
     ) -> None:
-        self.cpu = torch.zeros(*size, dtype=dtype, device="cpu", pin_memory=pin_memory)
+        self.cpu = torch.full(
+            size, fill_value, dtype=dtype, device="cpu", pin_memory=pin_memory
+        )
         self.gpu = self.cpu.to(device)
         if with_numpy:
             if dtype == torch.bfloat16:
@@ -128,7 +131,7 @@ class BlockTable:
         self.num_blocks_per_row = np.zeros(max_num_reqs, dtype=np.int32)
 
         self.slot_mapping = self._make_buffer(
-            self.max_num_batched_tokens, dtype=torch.int64
+            self.max_num_batched_tokens, dtype=torch.int64, fill_value=PAD_SLOT_ID
         )
 
         try:
@@ -239,17 +242,17 @@ class BlockTable:
         if self.slot_mapping_mode == SlotMappingMode.NONE:
             return
         if num_reqs <= 0:
-            self.slot_mapping.np.fill(-1)
-            self.slot_mapping.copy_to_gpu(0)
+            self.slot_mapping.np.fill(PAD_SLOT_ID)
+            self.slot_mapping.copy_to_gpu()
             return
 
         starts = np.asarray(query_start_loc, dtype=np.int64)[: num_reqs + 1]
         token_positions = np.asarray(positions, dtype=np.int64).reshape(-1)
         total_tokens = min(int(token_positions.shape[0]), int(starts[num_reqs]))
         mapping = self.slot_mapping.np
-        mapping.fill(-1)
+        mapping.fill(PAD_SLOT_ID)
         if total_tokens == 0:
-            self.slot_mapping.copy_to_gpu(0)
+            self.slot_mapping.copy_to_gpu()
             return
 
         token_indices = np.arange(total_tokens, dtype=np.int64)
@@ -262,7 +265,10 @@ class BlockTable:
         page_indices = np.minimum(page_indices, self.max_num_blocks_per_req - 1)
         block_ids = self.block_table.np[request_indices, page_indices]
         mapping[:total_tokens] = block_ids * self.block_size + row_indices
-        self.slot_mapping.copy_to_gpu(total_tokens)
+        # The compiled attention consumes the padded token bucket. Upload the
+        # sentinel tail as well so slots from a larger previous step cannot
+        # overwrite live KV rows during padding.
+        self.slot_mapping.copy_to_gpu()
 
     def commit_block_table(self, num_reqs: int) -> None:
         self.block_table.copy_to_gpu(num_reqs)
@@ -284,7 +290,7 @@ class BlockTable:
         return self.block_table.np
 
     def _make_buffer(
-        self, *size: int | torch.SymInt, dtype: torch.dtype
+        self, *size: int | torch.SymInt, dtype: torch.dtype, fill_value: int = 0
     ) -> CpuGpuBuffer:
         if self.device.type == "tpu" and os.environ.get("TPU_BACKEND_TYPE") == "dlc":
             return _DlcHostInitializedBuffer(
@@ -292,6 +298,7 @@ class BlockTable:
                 dtype=dtype,
                 device=self.device,
                 pin_memory=self.pin_memory,
+                fill_value=fill_value,
             )  # type: ignore[return-value]
         return CpuGpuBuffer(
             *size, dtype=dtype, device=self.device, pin_memory=self.pin_memory

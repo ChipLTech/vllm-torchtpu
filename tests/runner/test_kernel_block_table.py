@@ -13,6 +13,7 @@
 # limitations under the License.
 """Block tables that hold kernel block ids for split KV cache groups."""
 
+import numpy as np
 import pytest
 import torch
 
@@ -38,6 +39,17 @@ def _block_tables(block_sizes, slot_mapping_modes=None) -> MultiGroupBlockTable:
         max_num_blocks=[8] * len(block_sizes),
         slot_mapping_modes=slot_mapping_modes,
     )
+
+
+def test_dlc_host_slot_mapping_clears_padding_after_batch_shrinks():
+    table = _block_tables([256]).block_tables[0]
+    table.add_row([3, 4], 0)
+    table.compute_slot_mapping_cpu(1, np.array([0, 4]), np.arange(254, 258))
+    assert table.slot_mapping.gpu[:4].tolist() == [1022, 1023, 1024, 1025]
+    table.compute_slot_mapping_cpu(1, np.array([0, 1]), np.array([258]))
+    assert table.slot_mapping.gpu.tolist() == [1026] + [-1] * 63
+    table.compute_slot_mapping_cpu(0, np.array([0]), np.array([], dtype=np.int64))
+    assert table.slot_mapping.gpu.tolist() == [-1] * 64
 
 
 def test_only_split_groups_get_kernel_block_tables():
