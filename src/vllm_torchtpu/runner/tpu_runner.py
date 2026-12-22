@@ -549,6 +549,14 @@ def _pad_and_stage_substitution_indices(
 logger = init_logger(__name__)
 
 
+def _dlc_device_zeros(
+    shape: tuple[int, ...], dtype: torch.dtype, device: torch.device
+) -> torch.Tensor:
+    if device.type == "tpu" and os.environ.get("TPU_BACKEND_TYPE") == "dlc":
+        return torch.zeros(shape, dtype=dtype).to(device)
+    return torch.zeros(shape, dtype=dtype, device=device)
+
+
 def _dlc_device_ones(
     shape: tuple[int, ...], dtype: torch.dtype, device: torch.device
 ) -> torch.Tensor:
@@ -7198,10 +7206,26 @@ class TPUModelRunner(GPUModelRunner):
             moe_skip_policy.bf16_policy_scope(self._bf16_moe_skip_policy),
         ):
             load_model = cast(Callable[..., torch.nn.Module], model_loader.load_model)
-            with _dlc_host_model_constants():
-                model = load_model(
-                    vllm_config=self.vllm_config, model_config=self.model_config
-                )
+            host_model_load = (
+                is_dlc_backend()
+                and os.environ.get("VLLM_TPU_DLC_HOST_MODEL_LOAD", "1") != "0"
+            )
+            if host_model_load:
+                original_device = self.vllm_config.device_config.device
+                self.vllm_config.device_config.device = torch.device("cpu")
+                try:
+                    with _dlc_host_model_constants():
+                        model = load_model(
+                            vllm_config=self.vllm_config, model_config=self.model_config
+                        )
+                    model = model.to(original_device)
+                finally:
+                    self.vllm_config.device_config.device = original_device
+            else:
+                with _dlc_host_model_constants():
+                    model = load_model(
+                        vllm_config=self.vllm_config, model_config=self.model_config
+                    )
         validate_online_fp8(model, self.vllm_config.quant_config)
         self.model = model
         if self.model_adapter is not None:
@@ -8879,7 +8903,7 @@ class TPUModelRunner(GPUModelRunner):
                 )
 
     def _precompile_substitute_placeholder_token(self) -> None:
-        if not self.scheduler_config.async_scheduling:
+        if not self.scheduler_config.async_scheduling or not self._is_async_drafter:
             return
         # next_tokens source shapes the runtime produces: [num_reqs, 1] buckets
         # from non-spec sampling (kept 2D to avoid an eager view program), plus
@@ -8899,9 +8923,11 @@ class TPUModelRunner(GPUModelRunner):
             )
         with self._precompile_timed("substitute_placeholder_token"):
             for num_tokens in self.num_tokens_paddings:
-                input_ids = torch.zeros(num_tokens, dtype=torch.int32).to(self.device)
-                cur_input_indices = torch.zeros(num_tokens, dtype=torch.int32).to(
-                    self.device
+                input_ids = _dlc_device_zeros(
+                    (num_tokens,), torch.int32, self.device
+                )
+                cur_input_indices = _dlc_device_zeros(
+                    (num_tokens,), torch.int32, self.device
                 )
                 # -1 sentinel marks every slot as padding so the precompiled
                 # program is byte-identical to the runtime JIT call.
@@ -8909,7 +8935,7 @@ class TPUModelRunner(GPUModelRunner):
                     (num_tokens,), -1, dtype=torch.int32
                 ).to(self.device)
                 for shape in next_shapes:
-                    next_tokens = torch.zeros(shape, dtype=torch.int64).to(self.device)
+                    next_tokens = _dlc_device_zeros(shape, torch.int64, self.device)
                     out = _substitute_placeholder_token(
                         input_ids,
                         cur_input_indices,

@@ -76,6 +76,7 @@ from vllm_torchtpu.core.runner_slot_mamba import (
 from vllm_torchtpu.kernels.mla import dispatch as mla_dispatch
 from vllm_torchtpu.kv_cache_materializer import (
     LayerKVCache,
+    _zeros_for_device,
     build_kernel_block_size_by_group_id,
     can_share_attention_cache,
     format_kv_cache_layout_summary,
@@ -2337,7 +2338,7 @@ class KVCacheManager:
             # Allocate on the device: a host tensor staged through `.to()` costs
             # about twice the cache size in host RAM per worker.
             caches = tuple(
-                torch.zeros(shape, dtype=dtype, device=self.runner.device)
+                _zeros_for_device(shape, dtype, self.runner.device)
                 for shape, dtype in geometry
             )
             device_caches.extend(caches)
