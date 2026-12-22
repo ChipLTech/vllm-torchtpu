@@ -408,7 +408,9 @@ class DlcAttentionBackendImpl(AttentionImpl):
         # sizes by processing one GQA group and at most 32 tokens at a time.
         heads_per_kv = self.num_heads // self.num_kv_heads
         chunks = []
-        for token_start in range(0, bucket_tokens, 32):
+        num_chunks = (bucket_tokens + 31) // 32
+        for chunk_id in range(num_chunks):
+            token_start = chunk_id * 32
             token_end = token_start + 32
             query_chunk = query_3d[token_start:token_end]
             tokens = token_ids.narrow(0, token_start, query_chunk.shape[0])
