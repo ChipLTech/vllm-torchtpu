@@ -90,6 +90,14 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+def _keep_vllm_layout(layer: torch.nn.Module) -> bool:
+    import os
+
+    return bool(getattr(layer, KEEP_VLLM_LAYOUT_ATTR, False)) or (
+        os.environ.get("DLC_KEEP_VLLM_LAYOUT") == "1"
+    )
+
+
 class VllmUnquantizedLinearMethod(UnquantizedLinearMethod):
     """Dense linear on the canonical (k, n) weight layout.
 
@@ -108,7 +116,7 @@ class VllmUnquantizedLinearMethod(UnquantizedLinearMethod):
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         layer = cast("TpuLinear", layer)
-        if getattr(layer, KEEP_VLLM_LAYOUT_ATTR, False):
+        if _keep_vllm_layout(layer):
             # A consumer reads this weight raw and expects [n_out, n_in];
             # `apply` below falls back to the stock contraction.
             return
@@ -133,7 +141,7 @@ class VllmUnquantizedLinearMethod(UnquantizedLinearMethod):
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         layer = cast("TpuLinear", layer)
-        if getattr(layer, KEEP_VLLM_LAYOUT_ATTR, False):
+        if _keep_vllm_layout(layer):
             # Left in vLLM's [n_out, n_in] for a consumer that reads it raw.
             return super().apply(layer, x, bias)
         # layer.weight is [n_in, n_out], so this contracts x's trailing dim

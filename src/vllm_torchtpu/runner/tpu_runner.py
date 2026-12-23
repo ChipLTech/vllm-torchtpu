@@ -3995,6 +3995,7 @@ class TPUModelRunner(GPUModelRunner):
             ]
             + num_scheduled_tokens_per_req
         )
+        self.seq_lens_np[num_reqs:] = 0
         if self._prefill_ckpt_units is not None:
             assert self._prefill_ckpt_offsets_cpu is not None
             self._prefill_ckpt_units.fill_offsets(

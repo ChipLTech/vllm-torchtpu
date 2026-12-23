@@ -2193,16 +2193,25 @@ def _patch_vllm_vocab_parallel_embedding() -> None:
             )
         else:
             masked_input = input_
+        if self.tp_size > 1 and dlc:
+            assert input_mask is not None
+            from vllm.distributed import tensor_model_parallel_all_reduce
+
+            from vllm_torchtpu.layers.adapter.custom_ops.dlc_kv_cache_op import (
+                dlc_masked_embedding,
+            )
+
+            keep_mask = (~input_mask).unsqueeze(-1).to(torch.float32)
+            output_parallel = dlc_masked_embedding(
+                masked_input.to(torch.int32), self.weight, keep_mask
+            )
+            return tensor_model_parallel_all_reduce(output_parallel)
         output_parallel = self.quant_method.embedding(
             self, masked_input.to(torch.int32) if dlc else masked_input.long()
         )
         if self.tp_size > 1:
             assert input_mask is not None
-            if dlc:
-                keep_mask = (~input_mask).unsqueeze(-1).to(output_parallel.dtype)
-                output_parallel = output_parallel * keep_mask
-            else:
-                output_parallel.masked_fill_(input_mask.unsqueeze(-1), 0)
+            output_parallel.masked_fill_(input_mask.unsqueeze(-1), 0)
             from vllm.distributed import tensor_model_parallel_all_reduce
 
             return tensor_model_parallel_all_reduce(output_parallel)
