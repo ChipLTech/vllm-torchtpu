@@ -22,7 +22,7 @@ import torch.nn.functional as F
 
 from vllm_torchtpu.layers.adapter.custom_ops.dlc_kv_cache_op import (
     pack_bf16_cache,
-    qk_norm_rope,
+    qk_norm_rope_packed,
 )
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.tpu_vfio import is_dlc_backend
@@ -101,7 +101,7 @@ def maybe_patch_qwen3_dlc(model_config: ModelConfig | None = None) -> bool | Non
             return original_forward(self, positions, hidden_states)
         qkv, _ = self.qkv_proj(hidden_states)
         pos = positions if positions.ndim == 1 else positions.flatten()
-        q, k, v = qk_norm_rope(
+        q, k, v = qk_norm_rope_packed(
             pos,
             qkv,
             self.rotary_emb.dlc_cos_sin_cache,
@@ -109,10 +109,18 @@ def maybe_patch_qwen3_dlc(model_config: ModelConfig | None = None) -> bool | Non
             self.k_norm.weight,
             float(self.q_norm.variance_epsilon),
         )
-        attn_output = self.attn(
+        attn_i32 = self.attn(
             q.reshape(q.shape[0], -1),
             k.reshape(k.shape[0], -1),
             v.reshape(v.shape[0], -1),
+        )
+        # Unpack 128-wide low-half BF16 words in 256-word vectorized tiles so
+        # T>=64 avoids DLC's 3D scalar unpack SMEM overflow.
+        attn_output = (
+            (attn_i32.reshape(-1, 256) << 16)
+            .view(torch.float32)
+            .to(hidden_states.dtype)
+            .reshape(qkv.shape[0], -1)
         )
         output, _ = self.o_proj(attn_output)
         return output

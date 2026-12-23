@@ -303,7 +303,8 @@ class DlcAttentionBackendImpl(AttentionImpl):
         use_compact_kv = (
             block_size == 256
             and self.head_size == 128
-            and key_3d.dtype == torch.bfloat16
+            and key_3d.dtype in (torch.bfloat16, torch.int32)
+            and kv_cache.dtype in (torch.bfloat16, torch.int32)
             and self.num_kv_heads % 2 == 0
         )
         if use_compact_kv:
@@ -328,8 +329,8 @@ class DlcAttentionBackendImpl(AttentionImpl):
             and self.num_heads == 16
             and self.num_kv_heads == 2
             and self.head_size == 128
-            and query_3d.dtype == torch.bfloat16
-            and cache.dtype == torch.bfloat16
+            and query_3d.dtype in (torch.bfloat16, torch.int32)
+            and cache.dtype in (torch.bfloat16, torch.int32)
             and self.sliding_window is None
             and self.logits_soft_cap is None
         )

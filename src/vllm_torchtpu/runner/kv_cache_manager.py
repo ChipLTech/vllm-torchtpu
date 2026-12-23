@@ -2545,6 +2545,17 @@ class KVCacheManager:
                             kv_cache_spec.dtype,
                         )
                         dtype = kv_cache_spec.dtype
+                        if (
+                            is_dlc_backend()
+                            and dtype == torch.bfloat16
+                            and len(kv_cache_shape) == 4
+                            and kv_cache_shape[1:] == (2, 256, 256)
+                        ):
+                            # Store 2-head 128d DLC compact KV caches directly
+                            # as packed int32 [blocks, 2, 256, 128] so kernels
+                            # avoid per-layer BF16 pack/unpack overhead.
+                            kv_cache_shape = (*kv_cache_shape[:-1], 128)
+                            dtype = torch.int32
                         kv_caches[layer_name] = allocate_attention_region(
                             region, [(tuple(kv_cache_shape), dtype)]
                         )[0]
