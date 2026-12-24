@@ -257,23 +257,16 @@ def _dlc_top_tokens(
         )
         mask_bias = None
 
-    score_chunks = []
-    local_chunks = []
-    num_rows = logits.shape[0]
-    for r0 in range(num_rows):
-        chunk_f32 = logits[r0 : r0 + 1].float()
-        if mask_bias is not None:
-            chunk_f32 = chunk_f32 + mask_bias[None, :]
-        chunk_scores = chunk_f32.amax(dim=-1, keepdim=True)
-        chunk_local = torch.where(
-            chunk_f32 == chunk_scores,
-            vocab_ids[None, :],
-            vocab_size,
-        ).amin(dim=-1)
-        score_chunks.append(chunk_scores.squeeze(-1))
-        local_chunks.append(chunk_local)
-    scores = torch.cat(score_chunks, dim=0)
-    local = torch.cat(local_chunks, dim=0)
+    logits_f32 = logits.float()
+    if mask_bias is not None:
+        logits_f32 = logits_f32 + mask_bias[None, :]
+    scores = logits_f32.amax(dim=-1, keepdim=True)
+    local = torch.where(
+        logits_f32 == scores,
+        vocab_ids[None, :],
+        vocab_size,
+    ).amin(dim=-1)
+    scores = scores.squeeze(-1)
 
     if head.tp_size == 1:
         return local.to(torch.int32).view(-1, 1)
