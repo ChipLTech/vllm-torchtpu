@@ -793,6 +793,7 @@ class TpuPlatform(Platform):
         "tpu_int8",
         "compressed-tensors",
         "awq",
+        *(["awq_marlin"] if is_dlc_backend() else []),
         "fp8",
         "mxfp4",
         "modelopt_fp4",
@@ -1064,7 +1065,12 @@ class TpuPlatform(Platform):
     ) -> str:
         from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
-        if is_dlc_backend() and not attn_selector_config.use_mla:
+        if is_dlc_backend():
+            if attn_selector_config.use_mla:
+                return (
+                    "vllm_torchtpu.layers.adapter.dlc_mla_attention."
+                    "DlcMLAAttentionBackend"
+                )
             return "vllm_torchtpu.layers.adapter.dlc_attention.DlcAttentionBackend"
 
         # Ensure TPU attention backends (such as CUSTOM, which has no upstream
@@ -1318,9 +1324,21 @@ class TpuPlatform(Platform):
         from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
 
         if is_dlc_backend():
-            from vllm_torchtpu.layers.adapter.dlc_attention import DlcAttentionBackend
+            if (
+                vllm_config.model_config is not None
+                and vllm_config.model_config.use_mla
+            ):
+                from vllm_torchtpu.layers.adapter.dlc_mla_attention import (
+                    DlcMLAAttentionBackend,
+                )
 
-            backend = DlcAttentionBackend
+                backend = DlcMLAAttentionBackend
+            else:
+                from vllm_torchtpu.layers.adapter.dlc_attention import (
+                    DlcAttentionBackend,
+                )
+
+                backend = DlcAttentionBackend
         else:
             from vllm_torchtpu.layers.adapter.attention import (
                 PallasAttentionBackend,

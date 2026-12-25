@@ -246,6 +246,11 @@ PATCHES = (
         model_config=True,
     ),
     Patch(
+        "vllm_torchtpu.models.vllm.glm53_dlc_patch:maybe_patch_glm53_dlc",
+        ("platform_activation", "model_load"),
+        model_config=True,
+    ),
+    Patch(
         "vllm_torchtpu.models.vllm.qwen3_5_patch:maybe_patch_qwen3_5_attn_moe_overlap",
         ("platform_activation", "model_load"),
         model_config=True,

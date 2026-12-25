@@ -670,6 +670,34 @@ class KVCacheManager:
             elif isinstance(attn_module, MLAAttention):
                 if layer_name in kv_cache_spec:
                     continue
+                from vllm_torchtpu.tpu_vfio import is_dlc_backend
+
+                if is_dlc_backend():
+                    from vllm_torchtpu.layers.adapter.dlc_mla_attention import (
+                        DlcMLAAttentionBackend,
+                    )
+
+                    page_size_padded = (
+                        self.runner._hybrid_uniform_page_size_bytes
+                        if self.runner._hybrid_uniform_page_size_bytes is not None
+                        else DlcMLAAttentionBackend.get_kv_cache_page_size_bytes(
+                            block_size,
+                            1,
+                            attn_module.head_size,
+                            self.runner.kv_cache_dtype,
+                        )
+                    )
+                    kv_cache_spec[layer_name] = MLAAttentionSpec(
+                        block_size=block_size,
+                        num_kv_heads=1,
+                        head_size=attn_module.head_size,
+                        dtype=self.runner.kv_cache_dtype,
+                        cache_dtype_str=cache_dtype_str,
+                        page_size_padded=page_size_padded,
+                        num_head_slots=1,
+                        state_content_bytes=page_size_padded // block_size,
+                    )
+                    continue
                 sparse_page_size = (
                     None
                     if self.runner._hybrid_uniform_page_size_bytes is not None
@@ -2444,6 +2472,30 @@ class KVCacheManager:
                     attn_module = self.runner.vllm_config.compilation_config.static_forward_context.get(  # noqa: E501
                         layer_name
                     )
+                    from vllm_torchtpu.tpu_vfio import is_dlc_backend
+
+                    if is_dlc_backend():
+                        from vllm_torchtpu.layers.adapter.dlc_mla_attention import (
+                            DlcDeepseekV32IndexerBackend,
+                            DlcMLAAttentionBackend,
+                        )
+
+                        mla_backend_cls = (
+                            DlcDeepseekV32IndexerBackend
+                            if isinstance(attn_module, DeepseekV32IndexerCache)
+                            else DlcMLAAttentionBackend
+                        )
+                        kv_cache_shape = mla_backend_cls.get_kv_cache_shape(
+                            num_blocks,
+                            kv_cache_spec.block_size,
+                            kv_cache_spec.num_kv_heads,
+                            kv_cache_spec.head_size,
+                            kv_cache_spec.dtype,
+                        )
+                        kv_caches[layer_name] = allocate_attention_region(
+                            region, [(tuple(kv_cache_shape), kv_cache_spec.dtype)]
+                        )[0]
+                        continue
                     if getattr(attn_module, "use_sparse", False):
                         assert attn_module is not None
                         # Split (nope, rope) cache; each half's shape and dtype

@@ -1265,6 +1265,24 @@ class VllmTPUMLAAttention(MLAAttention):
             )
             synchronize_tensors(tensors)
 
+        from vllm_torchtpu.tpu_vfio import is_dlc_backend
+
+        if is_dlc_backend():
+            if self.W_UK_T.shape[-2] % 256 != 0:
+                pad_k = (-self.W_UK_T.shape[-2]) % 256
+                padded_uk = torch.nn.functional.pad(
+                    self.W_UK_T.detach().cpu(), (0, 0, 0, pad_k)
+                ).contiguous()
+                self.W_UK_T = Parameter(
+                    padded_uk.to(self.W_UK_T.device), requires_grad=False
+                )
+            self.mla_op = None
+            self.sparse_mla_op = None
+            self.sparse_mla_dcp_op = None
+            self.pcp_write_split_op = None
+            self.pcp_prefill_op = None
+            return
+
         impl = cast(PallasMLAttentionBackendImpl, self.impl)
         q_scale, k_scale, v_scale = impl._get_kv_scales(self)
         self.mla_op = impl._build_mla_op(
@@ -1367,7 +1385,14 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         # including `DeepseekV2MLAAttention.indexer`.
         indexer = mla_modules.indexer
         if indexer is not None:
-            indexer = VllmTPUIndexer.rebind(cast(Indexer, indexer))
+            from vllm_torchtpu.tpu_vfio import is_dlc_backend
+
+            if is_dlc_backend():
+                from vllm_torchtpu.layers.adapter.dlc_mla_attention import DlcIndexer
+
+                indexer = DlcIndexer.rebind(cast(Indexer, indexer))
+            else:
+                indexer = VllmTPUIndexer.rebind(cast(Indexer, indexer))
         self.indexer = indexer
         self.indexer_rope_emb = mla_modules.indexer_rotary_emb
         self.is_sparse = mla_modules.is_sparse
@@ -1464,6 +1489,16 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                     self.rotary_emb,
                     lambda t: torch.empty_like(t, device=device),
                 )
+        from vllm_torchtpu.tpu_vfio import is_dlc_backend
+
+        if is_dlc_backend():
+            from vllm_torchtpu.layers.adapter.custom_ops import dlc_mla_ops
+
+            device = torch.device(f"tpu:{torch.accelerator.current_device_index()}")
+            if self.rotary_emb is not None:
+                dlc_mla_ops.get_dlc_rope_table(self.rotary_emb, device)
+            if self.indexer_rope_emb is not None:
+                dlc_mla_ops.get_dlc_rope_table(self.indexer_rope_emb, device)
 
     def forward(
         self,

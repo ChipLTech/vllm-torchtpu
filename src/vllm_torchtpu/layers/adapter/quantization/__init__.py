@@ -50,6 +50,7 @@ from vllm_torchtpu.layers.adapter.quantization.online_fp8 import attach_online_f
 from vllm_torchtpu.layers.adapter.quantization.unquantized import VllmUnquantizedConfig
 from vllm_torchtpu.layers.core import quant_methods
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.tpu_vfio import is_dlc_backend
 
 logger = init_logger(__name__)
 
@@ -65,6 +66,13 @@ _BUILTIN_QUANT_CONFIGS: dict[str | None, type[VllmQuantConfig]] = {
     # TODO: Add more quantization methods as needed
     # quant_methods.AWQ: VllmAWQConfig,
 }
+if is_dlc_backend():
+    from vllm_torchtpu.layers.adapter.quantization.awq_marlin_dlc import (
+        AWQ_MARLIN,
+        VllmDlcAwqMarlinConfig,
+    )
+
+    _BUILTIN_QUANT_CONFIGS[AWQ_MARLIN] = VllmDlcAwqMarlinConfig
 
 # Checkpoint quant methods that model directories register for themselves.
 _MODEL_QUANT_CONFIGS: dict[str | None, type[VllmQuantConfig]] = {}
